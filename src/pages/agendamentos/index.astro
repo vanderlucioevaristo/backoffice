@@ -1,7 +1,7 @@
 ---
 import Layout from '../../layouts/Layout.astro';
 import { db } from '../../lib/auth';
-import { DIAS_SEMANA_LABELS } from '../../lib/empresa-service';
+import { DIAS_SEMANA_LABELS, parseAgendaCamposValores } from '../../lib/empresa-service';
 import { formatDoc, formatMoney, str } from '../../lib/validate';
 
 const u = Astro.locals.user!;
@@ -85,7 +85,7 @@ const { results: profissionaisLista } = await db()
 
 let sql = `
   SELECT a.id, a.data, a.hora_inicio, a.hora_fim, a.duracao_minutos, a.preco,
-         a.observacoes, a.status, a.visto_admin, a.criado_em,
+         a.observacoes, a.campos_personalizados, a.status, a.visto_admin, a.criado_em,
          s.nome AS servico_nome,
          pr.nome AS profissional_nome,
          p.nome AS cliente_nome, p.documento AS cliente_doc, p.celular AS cliente_celular, p.telefone AS cliente_telefone, p.email AS cliente_email
@@ -240,7 +240,16 @@ function formatDataBr(ymd: string): string {
               <td>
                 <strong>{a.servico_nome}</strong>
                 <div class="muted" style="font-size:12px">Duração: {a.duracao_minutos} min</div>
-                {a.observacoes && <div class="muted" style="font-size:12px">Obs: {a.observacoes}</div>}
+                {parseAgendaCamposValores(a.campos_personalizados).length > 0 && (
+                  <div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">
+                    {parseAgendaCamposValores(a.campos_personalizados).map((cp) => (
+                      <span class="tag" style="background:#f0fdfa;color:#0f766e;font-size:11.5px">
+                        <strong>{cp.label}:</strong> {cp.valor}
+                      </span>
+                    ))}
+                  </div>
+                )}
+                {a.observacoes && <div class="muted" style="font-size:12px;margin-top:2px">Obs: {a.observacoes}</div>}
               </td>
               <td>
                 {a.profissional_nome ? (

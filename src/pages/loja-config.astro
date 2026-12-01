@@ -3,8 +3,10 @@ import Layout from '../layouts/Layout.astro';
 import { db } from '../lib/auth';
 import { enviarEmailTesteConfiguracao } from '../lib/email';
 import {
+  AGENDA_CAMPOS_PADRAO,
   DIAS_SEMANA_LABELS,
   normalizarHandleInfinitePay,
+  parseAgendaCamposConfig,
   validarUrlExternaSegura,
 } from '../lib/empresa-service';
 import { onlyDigits, str } from '../lib/validate';
@@ -31,6 +33,7 @@ let emp = await db()
             COALESCE(agenda_intervalo_min, 30) AS agenda_intervalo_min,
             COALESCE(agenda_dias_semana, '1,2,3,4,5') AS agenda_dias_semana,
             agenda_datas_fechadas,
+            agenda_campos_config,
             COALESCE(NULLIF(cep_origem, ''), '01001000') AS cep_origem,
             COALESCE(mostrar_frete_vitrine, 1) AS mostrar_frete_vitrine,
             COALESCE(NULLIF(frete_provedor, ''), 'CORREIOS') AS frete_provedor,
@@ -92,13 +95,30 @@ if (Astro.request.method === 'POST') {
     .filter((v) => /^[0-6]$/.test(v));
   const agendaDiasSemana = diasMarcados.join(',');
   const agendaDatasFechadas = str(f, 'agenda_datas_fechadas', 1000);
+  const agendaCamposArray = AGENDA_CAMPOS_PADRAO.map((def) => {
+    const ativo = f.get(`agenda_campo_ativo_${def.id}`) === '1';
+    const label = str(f, `agenda_campo_label_${def.id}`, 80) || def.label;
+    return { id: def.id, ativo, label };
+  });
+  const agendaCamposConfig = JSON.stringify(agendaCamposArray);
   const cepOrigem = onlyDigits(str(f, 'cep_origem', 12)) || '01001000';
-  const freteProvedor = f.get('frete_provedor') === 'CEPCERTO' ? 'CEPCERTO' : 'CORREIOS';
+  const rawFreteProvedor = String(f.get('frete_provedor') ?? 'CORREIOS');
+  const freteProvedor =
+    rawFreteProvedor === 'CEPCERTO'
+      ? 'CEPCERTO'
+      : rawFreteProvedor === 'SEM_ENTREGA'
+        ? 'SEM_ENTREGA'
+        : 'CORREIOS';
   const cepcertoPublicKey =
     str(f, 'cepcerto_public_key', 160) || 'pk_live_98e56b325596efba0c511533a46f05a3ceae960d091bc459';
   const tempoSessaoMinutos = Math.max(1, Math.min(1440, Math.round(Number(f.get('tempo_sessao_minutos')) || 10)));
-  // Se o CEP Certo estiver habilitado, desabilita automaticamente o frete na apresentação do produto na vitrine
-  const mostrarFreteVitrine = freteProvedor === 'CEPCERTO' ? 0 : f.get('mostrar_frete_vitrine') ? 1 : 0;
+  // Se o CEP Certo ou Sem Entrega estiver habilitado, desabilita automaticamente o frete na apresentação do produto na vitrine
+  const mostrarFreteVitrine =
+    freteProvedor === 'CEPCERTO' || freteProvedor === 'SEM_ENTREGA'
+      ? 0
+      : f.get('mostrar_frete_vitrine')
+        ? 1
+        : 0;
   const nubankPixAtivo = f.get('nubank_pix_ativo') ? 1 : 0;
   const nubankLinkAtivo = f.get('nubank_link_ativo') ? 1 : 0;
   const pixInstituicao = str(f, 'pix_instituicao', 60) || 'Nubank';
@@ -140,7 +160,7 @@ if (Astro.request.method === 'POST') {
                 rodape_horario = ?, rodape_endereco = ?, rodape_suporte = ?, rodape_instagram = ?,
                 rodape_facebook = ?, rodape_copyright = ?, rodape_cor_fundo = ?, rodape_cor_texto = ?,
                 agenda_ativa = ?, agenda_menu_texto = ?, agenda_inicio = ?, agenda_fim = ?, agenda_intervalo_min = ?,
-                agenda_dias_semana = ?, agenda_datas_fechadas = ?, cep_origem = ?, mostrar_frete_vitrine = ?,
+                agenda_dias_semana = ?, agenda_datas_fechadas = ?, agenda_campos_config = ?, cep_origem = ?, mostrar_frete_vitrine = ?,
                 frete_provedor = ?, cepcerto_public_key = ?, tempo_sessao_minutos = ?,
                 nubank_pix_ativo = ?, nubank_link_ativo = ?, pix_instituicao = ?,
                 nubank_chave_pix = ?, nubank_cidade_pix = ?, nubank_link_padrao = ?,
@@ -177,6 +197,7 @@ if (Astro.request.method === 'POST') {
         agendaIntervaloMin,
         agendaDiasSemana,
         agendaDatasFechadas || null,
+        agendaCamposConfig,
         cepOrigem,
         mostrarFreteVitrine,
         freteProvedor,
@@ -229,6 +250,7 @@ if (Astro.request.method === 'POST') {
       agenda_intervalo_min: agendaIntervaloMin,
       agenda_dias_semana: agendaDiasSemana,
       agenda_datas_fechadas: agendaDatasFechadas,
+      agenda_campos_config: agendaCamposConfig,
       cep_origem: cepOrigem,
       mostrar_frete_vitrine: mostrarFreteVitrine,
       frete_provedor: freteProvedor,
@@ -269,6 +291,7 @@ if (Astro.request.method === 'POST') {
 
 const urlLoja = `/loja/${emp.codigo}`;
 const nomeExibicao = emp.loja_nome || emp.nome_fantasia || emp.razao_social;
+const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
 ---
 <Layout title="Personalizar Loja Virtual" active="loja-config">
   <style is:global>
@@ -509,18 +532,56 @@ const nomeExibicao = emp.loja_nome || emp.nome_fantasia || emp.razao_social;
             Nessas datas a agenda mostrará aos clientes que não haverá prestação de serviço.
           </small>
         </div>
+
+        <div class="c12" style="margin-top:8px">
+          <div style="padding:14px 16px;background:#f0fdfa;border:1.5px solid #99f6e4;border-radius:10px">
+            <div style="font-size:14px;font-weight:800;color:#0f766e;margin-bottom:4px">
+              📝 Campos Personalizados na Agenda (exibidos somente se marcados)
+            </div>
+            <small class="muted" style="display:block;margin-bottom:12px">
+              Marque os campos que deseja solicitar ao cliente no momento do agendamento e personalize a descrição de cada um como preferir. Campos desmarcados não aparecem na agenda.
+            </small>
+            <div class="grid">
+              {agendaCamposLista.map((campo, idx) => (
+                <div class="c6">
+                  <div style="padding:10px 12px;background:#ffffff;border:1px solid #cbd5e1;border-radius:8px">
+                    <label
+                      class="check"
+                      style="font-size:13px;font-weight:700;color:#0f766e;margin-bottom:6px;cursor:pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        name={`agenda_campo_ativo_${campo.id}`}
+                        value="1"
+                        checked={campo.ativo}
+                      />
+                      <span>Exibir Campo {idx + 1} na Agenda</span>
+                    </label>
+                    <label style="font-size:12px;margin-bottom:3px">Descrição / Rótulo do campo</label>
+                    <input
+                      name={`agenda_campo_label_${campo.id}`}
+                      value={campo.label}
+                      maxlength="80"
+                      placeholder={`Ex: ${AGENDA_CAMPOS_PADRAO[idx]?.label || `Campo ${idx + 1}`}`}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
       </div>
       </div>
     </div>
 
     <div class="card cfg-card" style="border-left:4px solid #0284c7">
       <div class="cfg-head" role="button" tabindex="0" aria-expanded="false">
-        <h2 style="color:#0369a1">🚚 Cálculo de Frete na Loja (Correios ou CEP Certo Multi-Fornecedor)</h2>
+        <h2 style="color:#0369a1">🚚 Cálculo de Frete na Loja (Correios, CEP Certo ou Sem Entrega)</h2>
         <span class="cfg-toggle-hint"><span class="cfg-toggle-lbl">Clique para abrir</span> <span class="cfg-chevron">▼</span></span>
       </div>
       <div class="cfg-body">
       <p class="muted" style="margin-top:8px;font-size:13px">
-        Escolha se a loja deve usar o cálculo interno <strong>somente com os Correios (PAC e SEDEX)</strong> ou a integração com o widget <strong>CEP Certo</strong> (cálculo em vários fornecedores/transportadoras). Quando o <strong>CEP Certo</strong> é habilitado, a exibição de frete na vitrine de produtos é desabilitada automaticamente.
+        Escolha se a loja deve usar o cálculo interno <strong>somente com os Correios (PAC e SEDEX)</strong>, a integração <strong>CEP Certo</strong> (vários fornecedores/transportadoras) ou <strong>Sem entrega (Somente retirada na loja)</strong>. Quando <strong>Sem entrega</strong> estiver selecionado, só haverá a opção de retirada ao concluir o pedido.
       </p>
       <div class="grid">
         <div class="c5">
@@ -531,6 +592,9 @@ const nomeExibicao = emp.loja_nome || emp.nome_fantasia || emp.razao_social;
             </option>
             <option value="CEPCERTO" selected={emp.frete_provedor === 'CEPCERTO'}>
               🚚 Integração CEP Certo (Vários fornecedores / transportadoras)
+            </option>
+            <option value="SEM_ENTREGA" selected={emp.frete_provedor === 'SEM_ENTREGA'}>
+              🏪 Sem entrega (Somente retirada na loja)
             </option>
           </select>
         </div>
@@ -556,20 +620,22 @@ const nomeExibicao = emp.loja_nome || emp.nome_fantasia || emp.razao_social;
           <label
             class="check"
             id="lbl-frete-vitrine"
-            style={`font-size:13.5px;font-weight:600;padding:10px 12px;border-radius:8px;border:1px solid #cbd5e1;background:#f8fafc;${emp.frete_provedor === 'CEPCERTO' ? 'opacity:0.55;cursor:not-allowed' : ''}`}
+            style={`font-size:13.5px;font-weight:600;padding:10px 12px;border-radius:8px;border:1px solid #cbd5e1;background:#f8fafc;${emp.frete_provedor === 'CEPCERTO' || emp.frete_provedor === 'SEM_ENTREGA' ? 'opacity:0.55;cursor:not-allowed' : ''}`}
           >
             <input
               type="checkbox"
               name="mostrar_frete_vitrine"
               id="chk-frete-vitrine"
               value="1"
-              checked={emp.frete_provedor !== 'CEPCERTO' && (emp.mostrar_frete_vitrine ?? 1) === 1}
-              disabled={emp.frete_provedor === 'CEPCERTO'}
+              checked={emp.frete_provedor !== 'CEPCERTO' && emp.frete_provedor !== 'SEM_ENTREGA' && (emp.mostrar_frete_vitrine ?? 1) === 1}
+              disabled={emp.frete_provedor === 'CEPCERTO' || emp.frete_provedor === 'SEM_ENTREGA'}
             />
             <span id="txt-frete-vitrine">
-              {emp.frete_provedor === 'CEPCERTO'
-                ? 'Mostrar frete na apresentação do produto na loja (Desabilitado automaticamente porque o CEP Certo está ativo)'
-                : 'Mostrar frete na apresentação do produto na loja (calculado com base no CEP do cliente logado)'}
+              {emp.frete_provedor === 'SEM_ENTREGA'
+                ? 'Mostrar frete na apresentação do produto na loja (Desabilitado automaticamente porque a loja está configurada como Sem entrega / Somente retirada)'
+                : emp.frete_provedor === 'CEPCERTO'
+                  ? 'Mostrar frete na apresentação do produto na loja (Desabilitado automaticamente porque o CEP Certo está ativo)'
+                  : 'Mostrar frete na apresentação do produto na loja (calculado com base no CEP do cliente logado)'}
             </span>
           </label>
         </div>
@@ -1182,14 +1248,17 @@ const nomeExibicao = emp.loja_nome || emp.nome_fantasia || emp.razao_social;
   const txtFreteVit = document.getElementById('txt-frete-vitrine');
   if (selFreteProv && chkFreteVit && lblFreteVit && txtFreteVit) {
     selFreteProv.addEventListener('change', () => {
-      const isCepCerto = selFreteProv.value === 'CEPCERTO';
-      if (isCepCerto) {
+      const val = selFreteProv.value;
+      const isSemEntrega = val === 'SEM_ENTREGA';
+      const isCepCerto = val === 'CEPCERTO';
+      if (isSemEntrega || isCepCerto) {
         chkFreteVit.checked = false;
         chkFreteVit.disabled = true;
         lblFreteVit.style.opacity = '0.55';
         lblFreteVit.style.cursor = 'not-allowed';
-        txtFreteVit.textContent =
-          'Mostrar frete na apresentação do produto na loja (Desabilitado automaticamente porque o CEP Certo está ativo)';
+        txtFreteVit.textContent = isSemEntrega
+          ? 'Mostrar frete na apresentação do produto na loja (Desabilitado automaticamente porque a loja está configurada como Sem entrega / Somente retirada)'
+          : 'Mostrar frete na apresentação do produto na loja (Desabilitado automaticamente porque o CEP Certo está ativo)';
       } else {
         chkFreteVit.disabled = false;
         lblFreteVit.style.opacity = '1';

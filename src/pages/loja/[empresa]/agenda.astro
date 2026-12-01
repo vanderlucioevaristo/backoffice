@@ -12,6 +12,8 @@ import {
   listarVisaoAgendaCliente,
   horaParaMinutos,
   minutosParaHora,
+  parseAgendaCamposConfig,
+  parseAgendaCamposValores,
   verificarDiaFuncionamentoAgenda,
   DIAS_SEMANA_LABELS,
 } from '../../../lib/empresa-service';
@@ -43,6 +45,9 @@ const hojeYmd = hojeDate.toISOString().slice(0, 10);
 
 const diasSemanaCfg = empresa.agenda_dias_semana ?? '1,2,3,4,5';
 const datasFechadasCfg = empresa.agenda_datas_fechadas ?? null;
+const camposPersonalizadosAtivos = parseAgendaCamposConfig(empresa.agenda_campos_config).filter(
+  (c) => c.ativo,
+);
 
 const paramData = Astro.url.searchParams.get('data');
 let dataSel = paramData ?? hojeYmd;
@@ -85,6 +90,13 @@ if (Astro.request.method === 'POST' && empresa.agenda_ativa === 1) {
     const dataForm = String(f.get('data') ?? dataSel).trim();
     const horaInicio = String(f.get('hora_inicio') ?? '').trim();
     const observacoes = str(f, 'observacoes', 400);
+    const camposPersonalizados = camposPersonalizadosAtivos
+      .map((c) => ({
+        id: c.id,
+        label: c.label,
+        valor: str(f, `campo_pers_${c.id}`, 200),
+      }))
+      .filter((c) => c.valor.length > 0);
 
     if (dataForm >= hojeYmd) dataSel = dataForm;
 
@@ -96,6 +108,7 @@ if (Astro.request.method === 'POST' && empresa.agenda_ativa === 1) {
       data: dataSel,
       horaInicio,
       observacoes,
+      camposPersonalizados,
       expedienteInicio: empresa.agenda_inicio || '08:00',
       expedienteFim: empresa.agenda_fim || '18:00',
       diasSemanaFuncionamento: diasSemanaCfg,
@@ -165,7 +178,8 @@ const ocupacoesDia = await listarVisaoAgendaCliente(db(), {
 // Lista somente os agendamentos pertencentes ao cliente logado
 const { results: meusAgendamentos } = await db()
   .prepare(
-    `SELECT a.id, a.data, a.hora_inicio, a.hora_fim, a.duracao_minutos, a.preco, a.status, a.observacoes,
+    `SELECT a.id, a.data, a.hora_inicio, a.hora_fim, a.duracao_minutos, a.preco, a.status,
+            a.observacoes, a.campos_personalizados,
             s.nome AS servico_nome,
             pr.nome AS profissional_nome
        FROM agendamentos a
@@ -401,6 +415,27 @@ function formatDataBr(ymd: string): string {
                 </small>
               </p>
 
+              {camposPersonalizadosAtivos.length > 0 && (
+                <div style="margin:12px 0;padding:12px 14px;background:#f0fdfa;border:1px solid #99f6e4;border-radius:10px">
+                  <div style="font-size:13px;font-weight:800;color:#0f766e;margin-bottom:8px">
+                    📝 Informações Adicionais do Atendimento
+                  </div>
+                  {camposPersonalizadosAtivos.map((campo) => (
+                    <p style="margin:0 0 10px">
+                      <label for={`inp-campo-${campo.id}`} style="font-weight:700;color:#1e293b">
+                        {campo.label}
+                      </label>
+                      <input
+                        id={`inp-campo-${campo.id}`}
+                        name={`campo_pers_${campo.id}`}
+                        maxlength="200"
+                        placeholder={`Informe ${campo.label}`}
+                      />
+                    </p>
+                  ))}
+                </div>
+              )}
+
               <p>
                 <label for="inp-obs">Observações (opcional)</label>
                 <textarea
@@ -515,7 +550,16 @@ function formatDataBr(ymd: string): string {
                   </td>
                   <td>
                     <strong>{m.servico_nome}</strong>
-                    {m.observacoes && <div class="muted" style="font-size:12px">Obs: {m.observacoes}</div>}
+                    {parseAgendaCamposValores(m.campos_personalizados).length > 0 && (
+                      <div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">
+                        {parseAgendaCamposValores(m.campos_personalizados).map((cp) => (
+                          <span class="tag" style="background:#f0fdfa;color:#0f766e;font-size:11.5px">
+                            <strong>{cp.label}:</strong> {cp.valor}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {m.observacoes && <div class="muted" style="font-size:12px;margin-top:2px">Obs: {m.observacoes}</div>}
                   </td>
                   <td>
                     {m.profissional_nome ? (

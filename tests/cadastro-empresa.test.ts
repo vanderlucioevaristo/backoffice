@@ -15,6 +15,9 @@ import {
   criarServico,
   criarProfissional,
   criarAgendamentoLoja,
+  parseAgendaCamposConfig,
+  parseAgendaCamposValores,
+  calcularStatusVencimentoProduto,
   listarVisaoAgendaCliente,
   contarNotificacoesAgendamentoBackoffice,
   contarNotificacoesPedidosBackoffice,
@@ -887,5 +890,76 @@ describe('Cadastro de Empresa com Usuário (Banco Temporário Isolado)', () => {
       .bind(novoPed!.id, empId)
       .run();
     assert.equal(await contarNotificacoesPedidosBackoffice(ctx.d1, empId), 0);
+
+    // Verifica os 6 campos personalizados da agenda (Raça do Pet, Porte, Peso + 3 campos adicionais com descrição editável)
+    const padrao = parseAgendaCamposConfig(null);
+    assert.equal(padrao.length, 6);
+    assert.equal(padrao[0].label, 'Raça do Pet');
+    assert.equal(padrao[1].label, 'Porte');
+    assert.equal(padrao[2].label, 'Peso');
+    assert.equal(padrao.every((c) => c.ativo === false), true);
+
+    const customCfg = parseAgendaCamposConfig(
+      JSON.stringify([
+        { id: 'campo1', ativo: true, label: 'Raça do Cachorro' },
+        { id: 'campo2', ativo: true, label: 'Porte' },
+        { id: 'campo3', ativo: true, label: 'Peso (kg)' },
+        { id: 'campo4', ativo: true, label: 'Nome do Pet' },
+        { id: 'campo5', ativo: false, label: 'Alergias' },
+        { id: 'campo6', ativo: false, label: 'Observação Extra' },
+      ]),
+    );
+    assert.equal(customCfg.filter((c) => c.ativo).length, 4);
+    assert.equal(customCfg[0].label, 'Raça do Cachorro');
+    assert.equal(customCfg[3].label, 'Nome do Pet');
+
+    const agComCampos = await criarAgendamentoLoja(ctx.d1, {
+      empresaId: empId,
+      parceiroId: cli1!.id,
+      servicoId: srvCorte.id,
+      data: '2026-11-26',
+      horaInicio: '15:00',
+      camposPersonalizados: [
+        { id: 'campo1', label: 'Raça do Cachorro', valor: 'Golden Retriever' },
+        { id: 'campo2', label: 'Porte', valor: 'Grande' },
+        { id: 'campo3', label: 'Peso (kg)', valor: '32 kg' },
+        { id: 'campo4', label: 'Nome do Pet', valor: 'Thor' },
+      ],
+    });
+    assert.equal(agComCampos.ok, true);
+    const agSalvo = await ctx.d1
+      .prepare('SELECT campos_personalizados FROM agendamentos WHERE id = ?')
+      .bind(agComCampos.agendamentoId!)
+      .first<{ campos_personalizados: string | null }>();
+    const valsSalvos = parseAgendaCamposValores(agSalvo?.campos_personalizados);
+    assert.equal(valsSalvos.length, 4);
+    assert.equal(valsSalvos[0].label, 'Raça do Cachorro');
+    assert.equal(valsSalvos[0].valor, 'Golden Retriever');
+    assert.equal(valsSalvos[3].valor, 'Thor');
+
+    // Verifica cálculo de vencimento de produtos (alerta com 7 dias / 1 semana de antecedência)
+    const vOk = calcularStatusVencimentoProduto('2026-12-20', '2026-12-01');
+    assert.ok(vOk);
+    assert.equal(vOk!.diasRestantes, 19);
+    assert.equal(vOk!.status, 'OK');
+    assert.equal(vOk!.alerta, false);
+
+    const vSemana = calcularStatusVencimentoProduto('2026-12-08', '2026-12-01');
+    assert.ok(vSemana);
+    assert.equal(vSemana!.diasRestantes, 7);
+    assert.equal(vSemana!.status, 'PROXIMO');
+    assert.equal(vSemana!.alerta, true);
+
+    const vHoje = calcularStatusVencimentoProduto('2026-12-01', '2026-12-01');
+    assert.ok(vHoje);
+    assert.equal(vHoje!.diasRestantes, 0);
+    assert.equal(vHoje!.status, 'VENCE_HOJE');
+    assert.equal(vHoje!.alerta, true);
+
+    const vVencido = calcularStatusVencimentoProduto('2026-11-28', '2026-12-01');
+    assert.ok(vVencido);
+    assert.equal(vVencido!.diasRestantes, -3);
+    assert.equal(vVencido!.status, 'VENCIDO');
+    assert.equal(vVencido!.alerta, true);
   });
 });

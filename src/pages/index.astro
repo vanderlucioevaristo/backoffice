@@ -2,6 +2,7 @@
 import Layout from '../layouts/Layout.astro';
 import { db } from '../lib/auth';
 import {
+  calcularStatusVencimentoProduto,
   formatarDuracaoHumana,
   iconeCategoriaLoja,
   obterMetricasDashboardLoja,
@@ -10,7 +11,7 @@ import { formatMoney, formatQty } from '../lib/validate';
 
 const u = Astro.locals.user!;
 
-const [c, pr, ped, dash] = await Promise.all([
+const [c, pr, ped, dash, prodDatasVenc] = await Promise.all([
   db()
     .prepare(
       `SELECT COUNT(*) total, COALESCE(SUM(eh_cliente),0) clientes, COALESCE(SUM(eh_fornecedor),0) fornecedores
@@ -32,7 +33,15 @@ const [c, pr, ped, dash] = await Promise.all([
     .bind(u.empresaId)
     .first<{ total: number; novos: number }>(),
   obterMetricasDashboardLoja(db(), u.empresaId),
+  db()
+    .prepare("SELECT data_vencimento FROM produtos WHERE empresa_id = ? AND ativo = 1 AND data_vencimento IS NOT NULL AND data_vencimento <> ''")
+    .bind(u.empresaId)
+    .all<{ data_vencimento: string }>(),
 ]);
+
+const qtdAlertaVencimento = (prodDatasVenc?.results || []).filter(
+  (r) => calcularStatusVencimentoProduto(r.data_vencimento)?.alerta,
+).length;
 
 const sp = Astro.url.searchParams;
 const erro = sp.get('erro') === 'permissao';
@@ -287,6 +296,13 @@ const maxCidadeAcessos = Math.max(
           <a href="/estoque" style="color:#dc2626;font-weight:700">⚠️ {pr?.baixo} com estoque baixo</a>
         ) : (
           <span>Estoque regular · <a href="/produtos/novo">+ Novo produto</a></span>
+        )}
+        {qtdAlertaVencimento > 0 && (
+          <div style="margin-top:3px">
+            <a href="/estoque?sit=vencimento_alerta" style="color:#b45309;font-weight:700">
+              📅 {qtdAlertaVencimento} vencido(s) ou vencendo em ≤ 7 dias →
+            </a>
+          </div>
         )}
       </div>
     </div>

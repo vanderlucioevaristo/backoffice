@@ -30,20 +30,32 @@ Astro.cookies.set(CLIENT_SESSION_COOKIE, token!, {
   maxAge: cliente.tempoSessaoSegundos || IDLE_TIMEOUT_SEC,
 });
 
-// Busca o CEP cadastrado do cliente (se houver) para pré-preencher o cálculo de frete
+// Busca o CEP e endereço cadastrado do cliente (se houver) para pré-preencher o cálculo de frete
 const dadosCliente = await db()
-  .prepare('SELECT cep, logradouro, numero, bairro, cidade, uf FROM parceiros WHERE id = ? AND empresa_id = ?')
+  .prepare('SELECT cep, logradouro, numero, complemento, bairro, cidade, uf FROM parceiros WHERE id = ? AND empresa_id = ?')
   .bind(cliente.id, empresa.id)
   .first<{
     cep: string | null;
     logradouro: string | null;
     numero: string | null;
+    complemento: string | null;
     bairro: string | null;
     cidade: string | null;
     uf: string | null;
   }>();
 
-let cepEntrega = onlyDigits(dadosCliente?.cep ?? '');
+const cepClienteOriginal = onlyDigits(dadosCliente?.cep ?? '');
+const enderecoClienteFormatado = [
+  [dadosCliente?.logradouro, dadosCliente?.numero].filter(Boolean).join(', '),
+  dadosCliente?.complemento,
+  dadosCliente?.bairro,
+  [dadosCliente?.cidade, dadosCliente?.uf].filter(Boolean).join('/'),
+  cepClienteOriginal ? `CEP ${cepClienteOriginal.replace(/^(\d{5})(\d{3})$/, '$1-$2')}` : '',
+]
+  .filter(Boolean)
+  .join(' · ');
+
+let cepEntrega = cepClienteOriginal;
 let erro = '';
 let pedidoConcluidoId = 0;
 let resumoPedidoConcluido: {
@@ -55,6 +67,9 @@ let resumoPedidoConcluido: {
   pixCopiaCola: string | null;
   linkPagamento: string | null;
   infinitepayLink: string | null;
+  destinatarioNome: string | null;
+  entregaOutroEndereco: boolean;
+  enderecoEntregaResumo: string | null;
 } | null = null;
 const agora = nowLocalIso();
 
@@ -91,16 +106,30 @@ if (Astro.request.method === 'POST') {
     }
   } else if (acao === 'finalizar') {
     const obs = str(f, 'observacoes', 1000);
+    const destinatarioNome = str(f, 'destinatario_nome', 140);
+    const entregaOutroEndereco = f.get('entrega_outro_endereco') === '1' ? 1 : 0;
+    const entregaCep = onlyDigits(str(f, 'entrega_cep', 15));
+    const entregaLogradouro = str(f, 'entrega_logradouro', 160);
+    const entregaNumero = str(f, 'entrega_numero', 30);
+    const entregaComplemento = str(f, 'entrega_complemento', 100);
+    const entregaBairro = str(f, 'entrega_bairro', 100);
+    const entregaCidade = str(f, 'entrega_cidade', 100);
+    const entregaUf = str(f, 'entrega_uf', 2).toUpperCase();
     const cepForm = onlyDigits(str(f, 'cep_entrega', 15));
     const modalidadeCodigo = String(f.get('frete_codigo') ?? 'PAC').toUpperCase();
-    if (cepForm) cepEntrega = cepForm;
+    if (entregaOutroEndereco === 1 && entregaCep) {
+      cepEntrega = entregaCep;
+    } else if (cepForm) {
+      cepEntrega = cepForm;
+    }
 
     const { results: cartItens } = await db()
       .prepare(
         `SELECT c.produto_id, c.quantidade, p.nome,
                 COALESCE(o.preco_oferta, p.preco_venda) AS preco_venda,
                 p.preco_custo, p.estoque_atual,
-                p.peso_kg, p.comprimento_cm, p.largura_cm, p.altura_cm
+                p.peso_kg, p.comprimento_cm, p.largura_cm, p.altura_cm,
+                COALESCE(p.somente_retirada, 0) AS somente_retirada
            FROM loja_carrinho c
            JOIN produtos p ON p.id = c.produto_id AND p.empresa_id = c.empresa_id
            LEFT JOIN loja_ofertas o
@@ -123,6 +152,7 @@ if (Astro.request.method === 'POST') {
         comprimento_cm: number;
         largura_cm: number;
         altura_cm: number;
+        somente_retirada: number;
       }>();
 
     if (cartItens.length === 0) {
@@ -139,9 +169,16 @@ if (Astro.request.method === 'POST') {
     let valorFrete = 0;
     let freteModalidade = 'Retirada na Loja';
     let fretePrazoDias = 1;
+    const temItemSomenteRetirada = cartItens.some((it) => Number(it.somente_retirada) === 1);
+    const forcarSomenteRetirada = empresa.frete_provedor === 'SEM_ENTREGA' || temItemSomenteRetirada;
 
     if (!erro) {
-      if (empresa.frete_provedor === 'CEPCERTO') {
+      if (forcarSomenteRetirada) {
+        valorFrete = 0;
+        freteModalidade = 'Retirada na Loja';
+        fretePrazoDias = 1;
+        cepEntrega = '';
+      } else if (empresa.frete_provedor === 'CEPCERTO') {
         freteModalidade = str(f, 'frete_modalidade_cepcerto', 80) || 'Frete CEP Certo';
         fretePrazoDias = Math.max(1, Number(f.get('frete_prazo_cepcerto')) || 5);
         const ehRetirada = /retirada/i.test(freteModalidade);
@@ -196,15 +233,34 @@ if (Astro.request.method === 'POST') {
     }
 
     if (!erro) {
+      const ehRetiradaFinal = /retirada/i.test(freteModalidade);
+      if (!ehRetiradaFinal && !destinatarioNome) {
+        erro = 'Informe o nome de quem vai receber a mercadoria para o envio.';
+      } else if (!ehRetiradaFinal && entregaOutroEndereco === 1) {
+        if (!/^\d{8}$/.test(entregaCep)) {
+          erro = 'Informe um CEP válido (8 dígitos) para o outro endereço de entrega.';
+        } else if (!entregaLogradouro || !entregaNumero || !entregaBairro || !entregaCidade || entregaUf.length !== 2) {
+          erro = 'Preencha todos os campos obrigatórios do outro endereço de entrega (Logradouro, Número, Bairro, Cidade e UF).';
+        }
+      }
+    }
+
+    if (!erro) {
       const formaPagamento = String(f.get('forma_pagamento') ?? 'PIX_NUBANK');
       const subtotalProdutos = cartItens.reduce((acc, it) => acc + it.quantidade * it.preco_venda, 0);
       const valorTotal = Math.round((subtotalProdutos + valorFrete) * 100) / 100;
+      const ehRetiradaFinal = /retirada/i.test(freteModalidade);
+      const destSalvar = ehRetiradaFinal ? destinatarioNome || null : destinatarioNome || cliente.nome;
+      const outroSalvar = !ehRetiradaFinal && entregaOutroEndereco === 1 ? 1 : 0;
 
       const ped = await db()
         .prepare(
           `INSERT INTO loja_pedidos
-             (empresa_id, parceiro_id, valor_total, valor_frete, frete_modalidade, frete_prazo_dias, cep_entrega, forma_pagamento, pagamento_status, observacoes, visto_admin)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDENTE', ?, 0) RETURNING id`,
+             (empresa_id, parceiro_id, valor_total, valor_frete, frete_modalidade, frete_prazo_dias, cep_entrega,
+              destinatario_nome, entrega_outro_endereco, entrega_cep, entrega_logradouro, entrega_numero,
+              entrega_complemento, entrega_bairro, entrega_cidade, entrega_uf,
+              forma_pagamento, pagamento_status, observacoes, visto_admin)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDENTE', ?, 0) RETURNING id`,
         )
         .bind(
           empresa.id,
@@ -214,6 +270,15 @@ if (Astro.request.method === 'POST') {
           freteModalidade,
           fretePrazoDias,
           cepEntrega || null,
+          destSalvar,
+          outroSalvar,
+          outroSalvar ? entregaCep || null : null,
+          outroSalvar ? entregaLogradouro || null : null,
+          outroSalvar ? entregaNumero || null : null,
+          outroSalvar ? entregaComplemento || null : null,
+          outroSalvar ? entregaBairro || null : null,
+          outroSalvar ? entregaCidade || null : null,
+          outroSalvar ? entregaUf || null : null,
           formaPagamento,
           obs || null,
         )
@@ -291,6 +356,18 @@ if (Astro.request.method === 'POST') {
         )
         .run();
 
+      const enderecoEntregaResumo = outroSalvar
+        ? [
+            [entregaLogradouro, entregaNumero].filter(Boolean).join(', '),
+            entregaComplemento,
+            entregaBairro,
+            [entregaCidade, entregaUf].filter(Boolean).join('/'),
+            entregaCep ? `CEP ${entregaCep.replace(/^(\d{5})(\d{3})$/, '$1-$2')}` : '',
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        : enderecoClienteFormatado || null;
+
       resumoPedidoConcluido = {
         freteModalidade,
         valorFrete,
@@ -300,6 +377,9 @@ if (Astro.request.method === 'POST') {
         pixCopiaCola: pixCopiaCola || null,
         linkPagamento: checkoutNu.paymentUrl || null,
         infinitepayLink: checkoutInfinite.paymentUrl || null,
+        destinatarioNome: destSalvar,
+        entregaOutroEndereco: outroSalvar === 1,
+        enderecoEntregaResumo,
       };
 
       for (const it of cartItens) {
@@ -355,7 +435,8 @@ const { results: itens } = await db()
             COALESCE(p.peso_kg, 0.3) AS peso_kg,
             COALESCE(p.comprimento_cm, 16) AS comprimento_cm,
             COALESCE(p.largura_cm, 11) AS largura_cm,
-            COALESCE(p.altura_cm, 5) AS altura_cm
+            COALESCE(p.altura_cm, 5) AS altura_cm,
+            COALESCE(p.somente_retirada, 0) AS somente_retirada
        FROM loja_carrinho c
        JOIN produtos p ON p.id = c.produto_id AND p.empresa_id = c.empresa_id
        LEFT JOIN loja_ofertas o
@@ -380,15 +461,19 @@ const { results: itens } = await db()
     comprimento_cm: number;
     largura_cm: number;
     altura_cm: number;
+    somente_retirada: number;
   }>();
 
 const totalCarrinho = itens.reduce((acc, it) => acc + it.quantidade * it.preco_venda, 0);
 const qtdTotal = itens.reduce((acc, it) => acc + Number(it.quantidade), 0);
 const baseUrl = `/loja/${empCodigo}`;
+const lojaSemEntrega = empresa.frete_provedor === 'SEM_ENTREGA';
+const itensSomenteRetirada = itens.filter((it) => Number(it.somente_retirada) === 1);
+const somenteRetiradaObrigatoria = lojaSemEntrega || itensSomenteRetirada.length > 0;
 
-// Se o cliente já tem CEP cadastrado, já pré-calcula as opções dos Correios
+// Se o cliente já tem CEP cadastrado e a entrega estiver habilitada, já pré-calcula as opções dos Correios
 const cotacaoInicial =
-  itens.length > 0 && /^\d{8}$/.test(cepEntrega)
+  !somenteRetiradaObrigatoria && empresa.frete_provedor === 'CORREIOS' && itens.length > 0 && /^\d{8}$/.test(cepEntrega)
     ? calcularFreteCorreios({
         cepOrigem: empresa.cep_origem || '01001000',
         cepDestino: cepEntrega,
@@ -404,13 +489,13 @@ const cotacaoInicial =
     : null;
 
 const freteInicial =
-  empresa.frete_provedor === 'CEPCERTO'
+  somenteRetiradaObrigatoria || empresa.frete_provedor === 'CEPCERTO'
     ? 0
     : cotacaoInicial?.ok
       ? cotacaoInicial.opcoes[0]?.valor ?? 0
       : 0;
 const fornecedorFreteInicial =
-  empresa.frete_provedor === 'CEPCERTO'
+  somenteRetiradaObrigatoria || empresa.frete_provedor === 'CEPCERTO'
     ? 'Retirada na Loja'
     : cotacaoInicial?.ok
       ? cotacaoInicial.opcoes[0]?.nome ?? 'Correios'
@@ -455,6 +540,11 @@ const pesoTotalCarrinho = Math.round(itens.reduce((acc, it) => acc + it.quantida
       width: auto;
       margin-top: 3px;
     }
+    @media (max-width: 720px) {
+      #box-outro-endereco > div > div {
+        grid-column: span 12 !important;
+      }
+    }
   </style>
 
   <div class="row">
@@ -474,6 +564,14 @@ const pesoTotalCarrinho = Math.round(itens.reduce((acc, it) => acc + it.quantida
       {resumoPedidoConcluido && (
         <div style="padding:12px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;margin:12px 0">
           <div><strong>Modalidade de Entrega:</strong> {resumoPedidoConcluido.freteModalidade} (até {resumoPedidoConcluido.prazoDias} dia(s) útil(eis))</div>
+          {resumoPedidoConcluido.destinatarioNome && (
+            <div><strong>Quem vai receber (Destinatário):</strong> {resumoPedidoConcluido.destinatarioNome}</div>
+          )}
+          {resumoPedidoConcluido.entregaOutroEndereco && resumoPedidoConcluido.enderecoEntregaResumo && (
+            <div>
+              <strong>Endereço de Entrega (Outro endereço):</strong> {resumoPedidoConcluido.enderecoEntregaResumo}
+            </div>
+          )}
           <div><strong>Valor do Frete:</strong> {formatMoney(resumoPedidoConcluido.valorFrete)}</div>
           <div><strong>Total Final do Pedido:</strong> <span style="color:var(--pr);font-weight:800">{formatMoney(resumoPedidoConcluido.valorTotal)}</span></div>
         </div>
@@ -607,6 +705,14 @@ const pesoTotalCarrinho = Math.round(itens.reduce((acc, it) => acc + it.quantida
                     <div>
                       <strong>{it.nome}</strong>
                       <div class="muted" style="font-size:12px">Disponível: {formatQty(it.estoque_atual)} {it.unidade}</div>
+                      {Number(it.somente_retirada) === 1 && (
+                        <span
+                          class="tag"
+                          style="display:inline-block;margin-top:3px;background:#fef3c7;color:#92400e;font-weight:700;font-size:11.5px"
+                        >
+                          🏪 Somente retirada na loja
+                        </span>
+                      )}
                     </div>
                   </div>
                 </td>
@@ -644,11 +750,172 @@ const pesoTotalCarrinho = Math.round(itens.reduce((acc, it) => acc + it.quantida
         </table>
       </div>
 
-      <form method="post" class="card" id="form-finalizar-pedido" data-empresa={empresa.codigo} data-subtotal={totalCarrinho}>
+      <form
+        method="post"
+        class="card"
+        id="form-finalizar-pedido"
+        data-empresa={empresa.codigo}
+        data-subtotal={totalCarrinho}
+        data-provedor={empresa.frete_provedor}
+        data-cep-cliente={cepClienteOriginal}
+      >
         <input type="hidden" name="_acao" value="finalizar" />
 
-        <!-- Bloco de Cálculo de Frete na confirmação do pedido (CEP Certo Multi-Fornecedor OU Somente Correios) -->
-        {empresa.frete_provedor === 'CEPCERTO' ? (
+        {itensSomenteRetirada.length > 0 && (
+          <div
+            style="padding:14px 16px;background:#fffbeb;border:2px solid #f59e0b;border-radius:12px;margin-bottom:16px;color:#78350f"
+          >
+            <div style="font-size:15px;font-weight:800;margin-bottom:4px">
+              ⚠️ Atenção: Existem produtos no seu pedido que permitem somente retirada na loja!
+            </div>
+            <div style="font-size:13.5px;line-height:1.45">
+              Produto(s) marcados como <strong>Somente Retirada</strong>:{' '}
+              <strong>{itensSomenteRetirada.map((it) => it.nome).join(', ')}</strong>.
+              <br />
+              Por este motivo, este pedido ficará disponível exclusivamente para <strong>Retirada na Loja (R$ 0,00)</strong>.
+              {!lojaSemEntrega && (
+                <span>
+                  {' '}Caso deseje receber os demais itens por envio/frete, remova o(s) produto(s) acima do carrinho.
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+
+        <!-- Bloco de Destinatário e Endereço de Entrega (exibido somente quando a loja e os itens permitem envio) -->
+        {!somenteRetiradaObrigatoria && (
+        <div class="frete-box" style="border-color:#cbd5e1;background:#ffffff">
+          <h3 style="margin:0 0 10px;font-size:16px;color:#0f172a">
+            📦 Destinatário e Endereço de Entrega (em caso de envio)
+          </h3>
+
+          <div style="margin-bottom:12px">
+            <label
+              for="inp-destinatario-nome"
+              style="display:block;font-size:13.5px;font-weight:700;color:#1e293b;margin-bottom:4px"
+            >
+              👤 Nome de quem vai receber a mercadoria
+            </label>
+            <input
+              id="inp-destinatario-nome"
+              name="destinatario_nome"
+              value={cliente.nome}
+              maxlength="140"
+              placeholder="Informe o nome completo de quem receberá o pedido no endereço de entrega"
+              style="width:100%;max-width:540px;padding:9px 12px;font-size:14.5px;border:1.5px solid #cbd5e1;border-radius:8px"
+            />
+            <small class="muted" style="display:block;margin-top:3px">
+              Preenchido com seu nome por padrão. Altere caso outra pessoa vá receber a mercadoria.
+            </small>
+          </div>
+
+          <div
+            style="padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:10px;font-size:13px"
+          >
+            <strong>Endereço cadastrado do cliente:</strong>{' '}
+            <span class="muted">{enderecoClienteFormatado || 'Nenhum endereço completo cadastrado no perfil.'}</span>
+          </div>
+
+          <label
+            class="check"
+            style="display:inline-flex;align-items:center;gap:8px;font-size:14px;font-weight:800;color:#0369a1;padding:9px 13px;background:#f0f9ff;border:1.5px solid #7dd3fc;border-radius:8px;cursor:pointer"
+          >
+            <input type="checkbox" id="chk-outro-endereco" name="entrega_outro_endereco" value="1" />
+            <span>ENTREGAR EM OUTRO ENDEREÇO</span>
+          </label>
+          <small class="muted" style="display:block;margin-top:4px">
+            Ao marcar esta opção, informe o novo endereço abaixo e o frete será recalculado automaticamente para o novo CEP.
+          </small>
+
+          <div
+            id="box-outro-endereco"
+            style="display:none;margin-top:14px;padding:14px;background:#f8fafc;border:1.5px solid #93c5fd;border-radius:10px"
+          >
+            <div style="font-size:13.5px;font-weight:800;color:#1e3a8a;margin-bottom:10px">
+              📍 Informe o Outro Endereço de Entrega
+            </div>
+            <div style="display:grid;grid-template-columns:repeat(12,1fr);gap:10px">
+              <div style="grid-column:span 5;min-width:0">
+                <label for="inp-outro-cep" style="font-size:12.5px;font-weight:700">CEP de Entrega *</label>
+                <div class="row" style="gap:6px;flex-wrap:nowrap">
+                  <input
+                    id="inp-outro-cep"
+                    name="entrega_cep"
+                    maxlength="9"
+                    placeholder="00000-000"
+                    style="min-width:120px"
+                  />
+                  <button
+                    type="button"
+                    class="btn sec sm"
+                    id="btn-buscar-outro-cep"
+                    style="white-space:nowrap;border-color:#0284c7;color:#0369a1;font-weight:700"
+                  >
+                    🔍 Buscar CEP e Recalcular Frete
+                  </button>
+                </div>
+              </div>
+              <div style="grid-column:span 7;min-width:0">
+                <label for="inp-outro-logradouro" style="font-size:12.5px;font-weight:700">Logradouro / Rua *</label>
+                <input id="inp-outro-logradouro" name="entrega_logradouro" maxlength="160" placeholder="Ex: Av. Paulista" />
+              </div>
+              <div style="grid-column:span 3;min-width:0">
+                <label for="inp-outro-numero" style="font-size:12.5px;font-weight:700">Número *</label>
+                <input id="inp-outro-numero" name="entrega_numero" maxlength="30" placeholder="Ex: 1000" />
+              </div>
+              <div style="grid-column:span 4;min-width:0">
+                <label for="inp-outro-complemento" style="font-size:12.5px;font-weight:700">Complemento</label>
+                <input id="inp-outro-complemento" name="entrega_complemento" maxlength="100" placeholder="Apto, bloco, sala..." />
+              </div>
+              <div style="grid-column:span 5;min-width:0">
+                <label for="inp-outro-bairro" style="font-size:12.5px;font-weight:700">Bairro *</label>
+                <input id="inp-outro-bairro" name="entrega_bairro" maxlength="100" placeholder="Bairro" />
+              </div>
+              <div style="grid-column:span 9;min-width:0">
+                <label for="inp-outro-cidade" style="font-size:12.5px;font-weight:700">Cidade *</label>
+                <input id="inp-outro-cidade" name="entrega_cidade" maxlength="100" placeholder="Cidade" />
+              </div>
+              <div style="grid-column:span 3;min-width:0">
+                <label for="inp-outro-uf" style="font-size:12.5px;font-weight:700">UF *</label>
+                <input
+                  id="inp-outro-uf"
+                  name="entrega_uf"
+                  maxlength="2"
+                  placeholder="SP"
+                  style="text-transform:uppercase"
+                />
+              </div>
+            </div>
+            <div id="msg-outro-cep" class="muted" style="font-size:12.5px;margin-top:8px"></div>
+          </div>
+        </div>
+        )}
+
+        <!-- Bloco de Cálculo de Frete na confirmação do pedido (Sem Entrega / Somente Retirada, CEP Certo Multi-Fornecedor OU Correios) -->
+        {somenteRetiradaObrigatoria ? (
+          <div class="frete-box" style="border-color:#fcd34d;background:#fffbeb">
+            <h3 style="margin:0 0 6px;font-size:16px;color:#92400e">
+              🏪 Retirada na Loja {lojaSemEntrega ? '(Loja sem entrega)' : '(Obrigatória para os itens do pedido)'}
+            </h3>
+            <p class="muted" style="margin:0 0 10px;font-size:13px;color:#78350f">
+              {lojaSemEntrega
+                ? 'Esta loja está configurada para atendimento exclusivamente com retirada no local. Não há cobrança de frete.'
+                : 'Existem produtos neste pedido que só permitem retirada na loja. O pedido será concluído na modalidade Retirada na Loja sem custo de frete.'}
+            </p>
+            <label class="frete-card ativo" style="border-color:#f59e0b;background:#ffffff;cursor:default">
+              <input type="radio" name="frete_codigo" value="RETIRADA" data-nome="Retirada na Loja" data-valor="0" checked />
+              <div style="flex:1">
+                <div style="display:flex;justify-content:space-between;font-weight:700;font-size:14px">
+                  <span>🏪 Retirada na Loja</span>
+                  <span style="color:#059669">R$ 0,00</span>
+                </div>
+                <div class="muted" style="font-size:12px;margin-top:2px">
+                  Retirar pessoalmente no endereço da loja (sem entrega / sem custo de frete)
+                </div>
+              </div>
+            </label>
+          </div>
+        ) : empresa.frete_provedor === 'CEPCERTO' ? (
           <div class="frete-box" style="border-color:#bae6fd;background:#f0f9ff">
             <div class="row" style="justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap">
               <div style="flex:1;min-width:240px">
@@ -875,7 +1142,7 @@ const pesoTotalCarrinho = Math.round(itens.reduce((acc, it) => acc + it.quantida
         </div>
       </form>
 
-      {empresa.frete_provedor === 'CEPCERTO' && (
+      {!somenteRetiradaObrigatoria && empresa.frete_provedor === 'CEPCERTO' && (
         <dialog
           id="dlg-frete-cepcerto"
           class="modal"
@@ -978,10 +1245,31 @@ const pesoTotalCarrinho = Math.round(itens.reduce((acc, it) => acc + it.quantida
 
       const empCodigo = form.getAttribute('data-empresa') || '';
       const subtotal = parseFloat(form.getAttribute('data-subtotal') || '0') || 0;
+      const provedorFrete = form.getAttribute('data-provedor') || 'CORREIOS';
+      const cepClienteOriginal = (form.getAttribute('data-cep-cliente') || '').replace(/\D/g, '');
+
+      const chkOutroEnd = document.getElementById('chk-outro-endereco');
+      const boxOutroEnd = document.getElementById('box-outro-endereco');
+      const inpOutroCep = document.getElementById('inp-outro-cep');
+      const btnBuscarOutroCep = document.getElementById('btn-buscar-outro-cep');
+      const inpOutroLogradouro = document.getElementById('inp-outro-logradouro');
+      const inpOutroNumero = document.getElementById('inp-outro-numero');
+      const inpOutroBairro = document.getElementById('inp-outro-bairro');
+      const inpOutroCidade = document.getElementById('inp-outro-cidade');
+      const inpOutroUf = document.getElementById('inp-outro-uf');
+      const msgOutroCep = document.getElementById('msg-outro-cep');
 
       function formatarMoeda(v) {
         return Number(v || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
       }
+      function formatarCep(d) {
+        const clean = String(d || '').replace(/\D/g, '');
+        return clean.length === 8 ? clean.slice(0, 5) + '-' + clean.slice(5) : clean;
+      }
+
+      // Referência cruzada para disparar recálculo de frete quando o cliente marca/altera "ENTREGAR EM OUTRO ENDEREÇO"
+      let recalcularFreteCepCertoAuto = null;
+      let recalcularFreteCorreiosAuto = null;
 
       // Diálogo de Cálculo de Frete Multi-Fornecedor (CEP Certo)
       const dlgCepCerto = document.getElementById('dlg-frete-cepcerto');
@@ -995,7 +1283,44 @@ const pesoTotalCarrinho = Math.round(itens.reduce((acc, it) => acc + it.quantida
       const boxDlgPacoteInfo = document.getElementById('dlg-cepcerto-pacote-info');
 
       if (dlgCepCerto && btnAbrirDlg) {
+        function aplicarOpcaoCepCerto(sel, cepDestFmt) {
+          if (!sel) return;
+          const fornecedorNome = sel.getAttribute('data-nome') || 'Frete CEP Certo';
+          const valFrete = Math.max(0, parseFloat(sel.getAttribute('data-valor') || '0') || 0);
+          const prazoDias = Math.max(1, parseInt(sel.getAttribute('data-prazo') || '5', 10) || 5);
+
+          if (inpModCepCerto) inpModCepCerto.value = fornecedorNome;
+          if (inpValCepCerto) inpValCepCerto.value = valFrete.toFixed(2);
+          if (inpPrazoCepCerto) inpPrazoCepCerto.value = String(prazoDias);
+          if (inpCepCepCerto && cepDestFmt) inpCepCepCerto.value = cepDestFmt;
+
+          const ehRetirada = sel.value === 'RETIRADA' || /retirada/i.test(fornecedorNome);
+          if (lblFornecedorFrete) lblFornecedorFrete.textContent = ehRetirada ? 'Retirada na Loja' : fornecedorNome;
+          if (lblFrete) {
+            lblFrete.textContent = 'R$ ' + formatarMoeda(valFrete);
+          }
+          if (lblTotal) lblTotal.textContent = 'R$ ' + formatarMoeda(subtotal + valFrete);
+
+          if (resumoBoxCepCerto) {
+            resumoBoxCepCerto.innerHTML =
+              'Fornecedor selecionado: <strong style="color:#0369a1">' +
+              fornecedorNome +
+              '</strong> · Prazo: <strong>até ' +
+              prazoDias +
+              ' dia(s) útil(eis)</strong> · Valor: <strong style="color:#059669">' +
+              (valFrete === 0 ? 'Grátis' : 'R$ ' + formatarMoeda(valFrete)) +
+              '</strong>' +
+              (cepDestFmt ? ' · CEP Destino: <strong>' + cepDestFmt + '</strong>' : '');
+          }
+
+          btnAbrirDlg.textContent = '🔄 Alterar Frete';
+        }
+
         btnAbrirDlg.addEventListener('click', () => {
+          if (chkOutroEnd && chkOutroEnd.checked && inpOutroCep && inpDlgCepDestino) {
+            const dOutro = inpOutroCep.value.replace(/\D/g, '');
+            if (dOutro.length === 8) inpDlgCepDestino.value = formatarCep(dOutro);
+          }
           dlgCepCerto.showModal();
           if (inpDlgCepDestino) {
             setTimeout(() => inpDlgCepDestino.focus(), 40);
@@ -1006,7 +1331,7 @@ const pesoTotalCarrinho = Math.round(itens.reduce((acc, it) => acc + it.quantida
           if (b) b.addEventListener('click', () => dlgCepCerto.close());
         });
 
-        async function executarCalculoNoDialogo() {
+        async function executarCalculoNoDialogo(autoAplicar) {
           if (!inpDlgCepDestino || !boxDlgResultados || !btnCalcularDlg) return;
           const cepLimpo = String(inpDlgCepDestino.value || '').replace(/\D/g, '');
           if (cepLimpo.length !== 8) {
@@ -1014,7 +1339,8 @@ const pesoTotalCarrinho = Math.round(itens.reduce((acc, it) => acc + it.quantida
               '<div class="msg err" style="margin:0">Informe um CEP de destino válido com 8 dígitos (ex.: 01310-100).</div>';
             return;
           }
-          inpDlgCepDestino.value = cepLimpo.slice(0, 5) + '-' + cepLimpo.slice(5);
+          const cepFmt = formatarCep(cepLimpo);
+          inpDlgCepDestino.value = cepFmt;
           btnCalcularDlg.disabled = true;
           btnCalcularDlg.textContent = 'Calculando...';
 
@@ -1101,6 +1427,13 @@ const pesoTotalCarrinho = Math.round(itens.reduce((acc, it) => acc + it.quantida
               });
 
               if (btnSalvarDlg) btnSalvarDlg.disabled = false;
+
+              if (autoAplicar) {
+                const primeiraOp = boxDlgResultados.querySelector('input[name="dlg_opcao_frete"]:checked');
+                if (primeiraOp) {
+                  aplicarOpcaoCepCerto(primeiraOp, cepFmt);
+                }
+              }
             }
           } catch {
             boxDlgResultados.innerHTML =
@@ -1111,14 +1444,39 @@ const pesoTotalCarrinho = Math.round(itens.reduce((acc, it) => acc + it.quantida
           }
         }
 
+        recalcularFreteCepCertoAuto = async (cepLimpo) => {
+          if (!inpDlgCepDestino) return;
+          if (!cepLimpo || cepLimpo.length !== 8) {
+            if (inpValCepCerto) inpValCepCerto.value = '0.00';
+            if (inpModCepCerto) inpModCepCerto.value = 'Aguardando cálculo do novo CEP';
+            if (inpCepCepCerto) inpCepCepCerto.value = '';
+            if (lblFornecedorFrete) lblFornecedorFrete.textContent = 'Informe o novo CEP';
+            if (lblFrete) lblFrete.textContent = 'R$ 0,00';
+            if (lblTotal) lblTotal.textContent = 'R$ ' + formatarMoeda(subtotal);
+            if (resumoBoxCepCerto) {
+              resumoBoxCepCerto.innerHTML =
+                '<span style="color:#b45309;font-weight:700">⚠️ Novo endereço ativado! Informe o CEP de entrega acima para recalcular automaticamente o frete.</span>';
+            }
+            return;
+          }
+          inpDlgCepDestino.value = formatarCep(cepLimpo);
+          if (resumoBoxCepCerto) {
+            resumoBoxCepCerto.innerHTML =
+              '<span style="color:#0369a1;font-weight:700">⏳ Recalculando frete para o CEP ' +
+              formatarCep(cepLimpo) +
+              '...</span>';
+          }
+          await executarCalculoNoDialogo(true);
+        };
+
         if (btnCalcularDlg) {
-          btnCalcularDlg.addEventListener('click', executarCalculoNoDialogo);
+          btnCalcularDlg.addEventListener('click', () => executarCalculoNoDialogo(false));
         }
         if (inpDlgCepDestino) {
           inpDlgCepDestino.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') {
               e.preventDefault();
-              executarCalculoNoDialogo();
+              executarCalculoNoDialogo(false);
             }
           });
         }
@@ -1129,159 +1487,243 @@ const pesoTotalCarrinho = Math.round(itens.reduce((acc, it) => acc + it.quantida
               boxDlgResultados &&
               boxDlgResultados.querySelector('input[name="dlg_opcao_frete"]:checked');
             if (!sel) return;
-
-            const fornecedorNome = sel.getAttribute('data-nome') || 'Frete CEP Certo';
-            const valFrete = Math.max(0, parseFloat(sel.getAttribute('data-valor') || '0') || 0);
-            const prazoDias = Math.max(1, parseInt(sel.getAttribute('data-prazo') || '5', 10) || 5);
             const cepDestFmt = inpDlgCepDestino ? inpDlgCepDestino.value.trim() : '';
-
-            if (inpModCepCerto) inpModCepCerto.value = fornecedorNome;
-            if (inpValCepCerto) inpValCepCerto.value = valFrete.toFixed(2);
-            if (inpPrazoCepCerto) inpPrazoCepCerto.value = String(prazoDias);
-            if (inpCepCepCerto && cepDestFmt) inpCepCepCerto.value = cepDestFmt;
-
-            const ehRetirada = sel.value === 'RETIRADA' || /retirada/i.test(fornecedorNome);
-            if (lblFornecedorFrete) lblFornecedorFrete.textContent = ehRetirada ? 'Retirada na Loja' : fornecedorNome;
-            if (lblFrete) {
-              lblFrete.textContent = 'R$ ' + formatarMoeda(valFrete);
-            }
-            if (lblTotal) lblTotal.textContent = 'R$ ' + formatarMoeda(subtotal + valFrete);
-
-            if (resumoBoxCepCerto) {
-              resumoBoxCepCerto.innerHTML =
-                'Fornecedor selecionado: <strong style="color:#0369a1">' +
-                fornecedorNome +
-                '</strong> · Prazo: <strong>até ' +
-                prazoDias +
-                ' dia(s) útil(eis)</strong> · Valor: <strong style="color:#059669">' +
-                (valFrete === 0 ? 'Grátis' : 'R$ ' + formatarMoeda(valFrete)) +
-                '</strong>' +
-                (cepDestFmt ? ' · CEP Destino: <strong>' + cepDestFmt + '</strong>' : '');
-            }
-
-            btnAbrirDlg.textContent = '🔄 Alterar Frete';
+            aplicarOpcaoCepCerto(sel, cepDestFmt);
             dlgCepCerto.close();
           });
         }
       }
 
-      if (!inpCep || !btnCalc || !containerOpcoes) return;
+      if (inpCep && btnCalc && containerOpcoes) {
+        function atualizarResumoFinanceiro() {
+          const selecionado = containerOpcoes.querySelector('input[name="frete_codigo"]:checked');
+          const valFrete = selecionado ? parseFloat(selecionado.getAttribute('data-valor') || '0') || 0 : 0;
+          const codFrete = selecionado ? selecionado.value : 'RETIRADA';
+          const nomeFrete = selecionado ? selecionado.getAttribute('data-nome') || 'Correios' : 'Retirada na Loja';
+          const ehRetirada = codFrete === 'RETIRADA' || /retirada/i.test(nomeFrete);
 
-      function atualizarResumoFinanceiro() {
-        const selecionado = containerOpcoes.querySelector('input[name="frete_codigo"]:checked');
-        const valFrete = selecionado ? parseFloat(selecionado.getAttribute('data-valor') || '0') || 0 : 0;
-        const codFrete = selecionado ? selecionado.value : 'RETIRADA';
-        const nomeFrete = selecionado ? selecionado.getAttribute('data-nome') || 'Correios' : 'Retirada na Loja';
-        const ehRetirada = codFrete === 'RETIRADA' || /retirada/i.test(nomeFrete);
+          if (lblFornecedorFrete) {
+            lblFornecedorFrete.textContent = ehRetirada ? 'Retirada na Loja' : nomeFrete;
+          }
+          if (lblFrete) {
+            lblFrete.textContent = 'R$ ' + formatarMoeda(valFrete);
+          }
+          if (lblTotal) lblTotal.textContent = 'R$ ' + formatarMoeda(subtotal + valFrete);
 
-        if (lblFornecedorFrete) {
-          lblFornecedorFrete.textContent = ehRetirada ? 'Retirada na Loja' : nomeFrete;
+          containerOpcoes.querySelectorAll('.frete-card').forEach((card) => {
+            const r = card.querySelector('input[type="radio"]');
+            card.classList.toggle('ativo', !!(r && r.checked));
+          });
         }
-        if (lblFrete) {
-          lblFrete.textContent = 'R$ ' + formatarMoeda(valFrete);
-        }
-        if (lblTotal) lblTotal.textContent = 'R$ ' + formatarMoeda(subtotal + valFrete);
 
-        containerOpcoes.querySelectorAll('.frete-card').forEach((card) => {
-          const r = card.querySelector('input[type="radio"]');
-          card.classList.toggle('ativo', !!(r && r.checked));
+        containerOpcoes.addEventListener('change', atualizarResumoFinanceiro);
+
+        async function calcularFrete() {
+          const cepLimpo = String(inpCep.value || '').replace(/\D/g, '');
+          if (cepLimpo.length !== 8) {
+            infoPacote.innerHTML = '<span style="color:#dc2626">Informe um CEP válido com 8 dígitos (ex.: 01001-000).</span>';
+            return;
+          }
+          inpCep.value = cepLimpo.slice(0, 5) + '-' + cepLimpo.slice(5);
+          btnCalc.disabled = true;
+          btnCalc.textContent = 'Calculando...';
+
+          try {
+            const resp = await fetch('/api/calcular-frete', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ empresa: empCodigo, cepDestino: cepLimpo }),
+            });
+            const data = await resp.json();
+            if (!resp.ok || !data.ok) {
+              infoPacote.innerHTML = '<span style="color:#dc2626">' + (data.erro || 'Erro ao calcular frete.') + '</span>';
+            } else {
+              const destTxt = data.localidadeDestino ? ' · Destino: <strong>' + data.localidadeDestino + '</strong>' : '';
+              infoPacote.innerHTML =
+                'Pacote estimado: Peso físico <strong>' +
+                data.pesoFisicoKg +
+                ' kg</strong> · Peso cúbico <strong>' +
+                data.pesoCubicoKg +
+                ' kg</strong> · Dimensões <strong>' +
+                data.dimensoesPacoteCm.comprimento +
+                '×' +
+                data.dimensoesPacoteCm.largura +
+                '×' +
+                data.dimensoesPacoteCm.altura +
+                ' cm</strong>' +
+                destTxt;
+
+              containerOpcoes.innerHTML = data.opcoes
+                .map((op, i) => {
+                  const icone = op.codigo === 'SEDEX' ? '⚡ ' : op.codigo === 'PAC' ? '📦 ' : '🏪 ';
+                  const precoTxt = op.valor === 0 ? 'Grátis' : 'R$ ' + formatarMoeda(op.valor);
+                  return (
+                    '<label class="frete-card ' +
+                    (i === 0 ? 'ativo' : '') +
+                    '">' +
+                    '<input type="radio" name="frete_codigo" value="' +
+                    op.codigo +
+                    '" data-nome="' +
+                    op.nome.replace(/"/g, '&quot;') +
+                    '" data-valor="' +
+                    op.valor +
+                    '" ' +
+                    (i === 0 ? 'checked' : '') +
+                    ' />' +
+                    '<div style="flex:1">' +
+                    '<div style="display:flex;justify-content:space-between;font-weight:700;font-size:14px">' +
+                    '<span>' +
+                    icone +
+                    op.nome +
+                    '</span>' +
+                    '<span style="color:var(--pr)">' +
+                    precoTxt +
+                    '</span>' +
+                    '</div>' +
+                    '<div class="muted" style="font-size:12px;margin-top:2px">' +
+                    op.descricao +
+                    '</div>' +
+                    '</div>' +
+                    '</label>'
+                  );
+                })
+                .join('');
+
+              atualizarResumoFinanceiro();
+            }
+          } catch {
+            infoPacote.innerHTML = '<span style="color:#dc2626">Falha de comunicação ao calcular o frete.</span>';
+          } finally {
+            btnCalc.disabled = false;
+            btnCalc.textContent = '📦 Calcular Correios';
+          }
+        }
+
+        recalcularFreteCorreiosAuto = async (cepLimpo) => {
+          if (!cepLimpo || cepLimpo.length !== 8) {
+            inpCep.value = '';
+            infoPacote.innerHTML =
+              '<span style="color:#b45309;font-weight:700">⚠️ Novo endereço ativado! Informe o CEP do outro endereço acima para recalcular o frete.</span>';
+            return;
+          }
+          inpCep.value = formatarCep(cepLimpo);
+          await calcularFrete();
+        };
+
+        btnCalc.addEventListener('click', calcularFrete);
+        inpCep.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            calcularFrete();
+          }
+        });
+        inpCep.addEventListener('input', () => {
+          const d = inpCep.value.replace(/\D/g, '');
+          if (d.length === 8) calcularFrete();
         });
       }
 
-      containerOpcoes.addEventListener('change', atualizarResumoFinanceiro);
-
-      async function calcularFrete() {
-        const cepLimpo = String(inpCep.value || '').replace(/\D/g, '');
+      // Controle do checkbox "ENTREGAR EM OUTRO ENDEREÇO": mostra/oculta campos, consulta CEP e recalcula o frete
+      async function consultarOutroCepERecalcular() {
+        if (!inpOutroCep) return;
+        const cepLimpo = inpOutroCep.value.replace(/\D/g, '');
         if (cepLimpo.length !== 8) {
-          infoPacote.innerHTML = '<span style="color:#dc2626">Informe um CEP válido com 8 dígitos (ex.: 01001-000).</span>';
+          if (msgOutroCep) {
+            msgOutroCep.innerHTML = '<span style="color:#dc2626">Informe um CEP válido com 8 dígitos para buscar o endereço e recalcular o frete.</span>';
+          }
           return;
         }
-        inpCep.value = cepLimpo.slice(0, 5) + '-' + cepLimpo.slice(5);
-        btnCalc.disabled = true;
-        btnCalc.textContent = 'Calculando...';
+        inpOutroCep.value = formatarCep(cepLimpo);
+        if (msgOutroCep) {
+          msgOutroCep.innerHTML = '<span style="color:#0369a1">⏳ Consultando endereço e recalculando o frete...</span>';
+        }
 
+        // 1. Consulta endereço pelo CEP
         try {
-          const resp = await fetch('/api/calcular-frete', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ empresa: empCodigo, cepDestino: cepLimpo }),
-          });
+          const resp = await fetch('/api/consulta-cep?cep=' + encodeURIComponent(cepLimpo));
           const data = await resp.json();
-          if (!resp.ok || !data.ok) {
-            infoPacote.innerHTML = '<span style="color:#dc2626">' + (data.erro || 'Erro ao calcular frete.') + '</span>';
-          } else {
-            const destTxt = data.localidadeDestino ? ' · Destino: <strong>' + data.localidadeDestino + '</strong>' : '';
-            infoPacote.innerHTML =
-              'Pacote estimado: Peso físico <strong>' +
-              data.pesoFisicoKg +
-              ' kg</strong> · Peso cúbico <strong>' +
-              data.pesoCubicoKg +
-              ' kg</strong> · Dimensões <strong>' +
-              data.dimensoesPacoteCm.comprimento +
-              '×' +
-              data.dimensoesPacoteCm.largura +
-              '×' +
-              data.dimensoesPacoteCm.altura +
-              ' cm</strong>' +
-              destTxt;
-
-            containerOpcoes.innerHTML = data.opcoes
-              .map((op, i) => {
-                const icone = op.codigo === 'SEDEX' ? '⚡ ' : op.codigo === 'PAC' ? '📦 ' : '🏪 ';
-                const precoTxt = op.valor === 0 ? 'Grátis' : 'R$ ' + formatarMoeda(op.valor);
-                return (
-                  '<label class="frete-card ' +
-                  (i === 0 ? 'ativo' : '') +
-                  '">' +
-                  '<input type="radio" name="frete_codigo" value="' +
-                  op.codigo +
-                  '" data-nome="' +
-                  op.nome.replace(/"/g, '&quot;') +
-                  '" data-valor="' +
-                  op.valor +
-                  '" ' +
-                  (i === 0 ? 'checked' : '') +
-                  ' />' +
-                  '<div style="flex:1">' +
-                  '<div style="display:flex;justify-content:space-between;font-weight:700;font-size:14px">' +
-                  '<span>' +
-                  icone +
-                  op.nome +
-                  '</span>' +
-                  '<span style="color:var(--pr)">' +
-                  precoTxt +
-                  '</span>' +
-                  '</div>' +
-                  '<div class="muted" style="font-size:12px;margin-top:2px">' +
-                  op.descricao +
-                  '</div>' +
-                  '</div>' +
-                  '</label>'
-                );
-              })
-              .join('');
-
-            atualizarResumoFinanceiro();
+          if (resp.ok && data.ok && data.endereco) {
+            if (inpOutroLogradouro && data.endereco.logradouro) inpOutroLogradouro.value = data.endereco.logradouro;
+            if (inpOutroBairro && data.endereco.bairro) inpOutroBairro.value = data.endereco.bairro;
+            if (inpOutroCidade && data.endereco.cidade) inpOutroCidade.value = data.endereco.cidade;
+            if (inpOutroUf && data.endereco.uf) inpOutroUf.value = data.endereco.uf;
+            if (msgOutroCep) {
+              msgOutroCep.innerHTML =
+                '<span style="color:#047857;font-weight:600">✓ Endereço localizado (' +
+                (data.endereco.cidade || '') +
+                '/' +
+                (data.endereco.uf || '') +
+                ') e frete recalculado para o CEP ' +
+                formatarCep(cepLimpo) +
+                '!</span>';
+            }
+          } else if (msgOutroCep) {
+            msgOutroCep.innerHTML =
+              '<span style="color:#b45309">CEP não encontrado automaticamente — preencha rua, bairro e cidade manualmente. Frete recalculado para o CEP informado.</span>';
           }
         } catch {
-          infoPacote.innerHTML = '<span style="color:#dc2626">Falha de comunicação ao calcular o frete.</span>';
-        } finally {
-          btnCalc.disabled = false;
-          btnCalc.textContent = '📦 Calcular Correios';
+          if (msgOutroCep) {
+            msgOutroCep.innerHTML =
+              '<span style="color:#b45309">Preencha os campos do endereço manualmente. Recalculando o frete...</span>';
+          }
+        }
+
+        // 2. Recalcula o frete automaticamente para o novo CEP
+        if (provedorFrete === 'CEPCERTO' && recalcularFreteCepCertoAuto) {
+          await recalcularFreteCepCertoAuto(cepLimpo);
+        } else if (recalcularFreteCorreiosAuto) {
+          await recalcularFreteCorreiosAuto(cepLimpo);
         }
       }
 
-      btnCalc.addEventListener('click', calcularFrete);
-      inpCep.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          calcularFrete();
-        }
-      });
-      inpCep.addEventListener('input', () => {
-        const d = inpCep.value.replace(/\D/g, '');
-        if (d.length === 8) calcularFrete();
-      });
+      if (chkOutroEnd && boxOutroEnd) {
+        chkOutroEnd.addEventListener('change', async () => {
+          const marcado = chkOutroEnd.checked;
+          boxOutroEnd.style.display = marcado ? 'block' : 'none';
+
+          if (marcado) {
+            const dOutro = inpOutroCep ? inpOutroCep.value.replace(/\D/g, '') : '';
+            if (dOutro.length === 8) {
+              await consultarOutroCepERecalcular();
+            } else {
+              if (provedorFrete === 'CEPCERTO' && recalcularFreteCepCertoAuto) {
+                await recalcularFreteCepCertoAuto('');
+              } else if (recalcularFreteCorreiosAuto) {
+                await recalcularFreteCorreiosAuto('');
+              }
+              if (inpOutroCep) setTimeout(() => inpOutroCep.focus(), 40);
+            }
+          } else {
+            // Voltou para o endereço cadastrado do cliente -> restaura o CEP original e recalcula o frete
+            if (msgOutroCep) msgOutroCep.textContent = '';
+            if (provedorFrete === 'CEPCERTO' && recalcularFreteCepCertoAuto) {
+              if (cepClienteOriginal.length === 8) {
+                await recalcularFreteCepCertoAuto(cepClienteOriginal);
+              }
+            } else if (recalcularFreteCorreiosAuto) {
+              if (cepClienteOriginal.length === 8) {
+                await recalcularFreteCorreiosAuto(cepClienteOriginal);
+              }
+            }
+          }
+        });
+      }
+
+      if (btnBuscarOutroCep) {
+        btnBuscarOutroCep.addEventListener('click', consultarOutroCepERecalcular);
+      }
+      if (inpOutroCep) {
+        inpOutroCep.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            consultarOutroCepERecalcular();
+          }
+        });
+        inpOutroCep.addEventListener('input', () => {
+          const d = inpOutroCep.value.replace(/\D/g, '');
+          if (d.length === 8) consultarOutroCepERecalcular();
+        });
+      }
     })();
   </script>
 </LojaLayout>

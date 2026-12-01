@@ -46,6 +46,8 @@ let p: Record<string, any> = {
   largura_cm: 11,
   altura_cm: 5,
   formato_correios: 1,
+  somente_retirada: 0,
+  data_vencimento: '',
   ativo: 1,
 };
 let vinculos: FornVinculo[] = [];
@@ -106,6 +108,10 @@ if (Astro.request.method === 'POST') {
     formato_correios: [1, 2, 3].includes(Number(f.get('formato_correios')))
       ? Number(f.get('formato_correios'))
       : 1,
+    somente_retirada: f.get('somente_retirada') ? 1 : 0,
+    data_vencimento: /^\d{4}-\d{2}-\d{2}$/.test(str(f, 'data_vencimento', 10))
+      ? str(f, 'data_vencimento', 10)
+      : '',
     localizacao: str(f, 'localizacao', 100),
     observacoes: str(f, 'observacoes', 2000),
     foto,
@@ -174,7 +180,7 @@ if (Astro.request.method === 'POST') {
     const cols = [
       'codigo','codigo_barras','nome','descricao','categoria','marca','cor','unidade','ncm',
       'preco_custo','preco_venda','estoque_atual','estoque_minimo',
-      'peso_kg','comprimento_cm','largura_cm','altura_cm','formato_correios',
+      'peso_kg','comprimento_cm','largura_cm','altura_cm','formato_correios','somente_retirada','data_vencimento',
       'localizacao','observacoes','foto','ativo',
     ];
     const vals = cols.map((c) => (typeof p[c] === 'string' && p[c] === '' ? null : p[c]));
@@ -346,16 +352,23 @@ const rowsToRender: FornVinculo[] =
           <input id="inp-lucro" readonly tabindex="-1" style="background:#f9fafb;color:var(--mu)" />
         </div>
 
-        <div class="c4">
+        <div class="c3">
           <label>Quantidade em estoque</label>
           <input name="estoque_atual" type="number" step="0.001" value={p.estoque_atual ?? 0} />
         </div>
-        <div class="c4">
+        <div class="c3">
           <label>Estoque mínimo (alerta)</label>
           <input name="estoque_minimo" type="number" step="0.001" min="0" value={p.estoque_minimo ?? 0} />
         </div>
+        <div class="c3">
+          <label>📅 Data de vencimento (opcional)</label>
+          <input name="data_vencimento" type="date" value={v('data_vencimento')} />
+          <small class="muted" style="display:block;margin-top:3px">
+            O controle de estoque avisará com 7 dias de antecedência.
+          </small>
+        </div>
         {!isNew && (
-          <div class="c4">
+          <div class="c3">
             <label>&nbsp;</label>
             <a class="btn sec" href={`/estoque?produto=${id}`}>Ver extrato de estoque (Kardex) →</a>
           </div>
@@ -419,6 +432,18 @@ const rowsToRender: FornVinculo[] =
         <div class="c12">
           <small class="muted" id="resumo-cubagem">
             Peso cúbico Correios (C × L × A ÷ 6000): calculando...
+          </small>
+        </div>
+        <div class="c12" style="margin-top:6px">
+          <label
+            class="check"
+            style="font-size:14px;font-weight:700;color:#92400e;padding:10px 12px;background:#fffbeb;border:1.5px solid #fcd34d;border-radius:8px;cursor:pointer"
+          >
+            <input type="checkbox" name="somente_retirada" value="1" checked={Number(p.somente_retirada ?? 0) === 1} />
+            <span>🏪 Somente retirada (este produto não permite envio — apenas retirada na loja)</span>
+          </label>
+          <small class="muted" style="display:block;margin-top:4px">
+            Quando marcado, o cliente será avisado ao finalizar o pedido que existem produtos que só permitem retirada no pedido.
           </small>
         </div>
       </div>

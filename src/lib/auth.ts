@@ -126,6 +126,8 @@ export async function ensureSchema(): Promise<void> {
         altura_cm REAL NOT NULL DEFAULT 5,
         largura_cm REAL NOT NULL DEFAULT 11,
         formato_correios INTEGER NOT NULL DEFAULT 1,
+        somente_retirada INTEGER NOT NULL DEFAULT 0,
+        data_vencimento TEXT,
         localizacao TEXT,
         observacoes TEXT,
         foto TEXT,
@@ -278,6 +280,7 @@ export async function ensureSchema(): Promise<void> {
         duracao_minutos INTEGER NOT NULL,
         preco REAL NOT NULL DEFAULT 0,
         observacoes TEXT,
+        campos_personalizados TEXT,
         status TEXT NOT NULL DEFAULT 'AGENDADO' CHECK (status IN ('AGENDADO','CONFIRMADO','CONCLUIDO','CANCELADO')),
         visto_admin INTEGER NOT NULL DEFAULT 0,
         criado_em TEXT NOT NULL DEFAULT (datetime('now'))
@@ -441,6 +444,19 @@ export async function ensureSchema(): Promise<void> {
       "ALTER TABLE loja_visitas_metricas ADD COLUMN longitude REAL",
       "ALTER TABLE agendamentos ADD COLUMN profissional_id INTEGER REFERENCES profissionais(id) ON DELETE SET NULL",
       "ALTER TABLE loja_pedidos ADD COLUMN visto_admin INTEGER NOT NULL DEFAULT 1",
+      "ALTER TABLE loja_pedidos ADD COLUMN destinatario_nome TEXT",
+      "ALTER TABLE loja_pedidos ADD COLUMN entrega_outro_endereco INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE loja_pedidos ADD COLUMN entrega_cep TEXT",
+      "ALTER TABLE loja_pedidos ADD COLUMN entrega_logradouro TEXT",
+      "ALTER TABLE loja_pedidos ADD COLUMN entrega_numero TEXT",
+      "ALTER TABLE loja_pedidos ADD COLUMN entrega_complemento TEXT",
+      "ALTER TABLE loja_pedidos ADD COLUMN entrega_bairro TEXT",
+      "ALTER TABLE loja_pedidos ADD COLUMN entrega_cidade TEXT",
+      "ALTER TABLE loja_pedidos ADD COLUMN entrega_uf TEXT",
+      "ALTER TABLE produtos ADD COLUMN somente_retirada INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE empresas ADD COLUMN agenda_campos_config TEXT",
+      "ALTER TABLE agendamentos ADD COLUMN campos_personalizados TEXT",
+      "ALTER TABLE produtos ADD COLUMN data_vencimento TEXT",
     ];
     for (const alt of alters) {
       await database.prepare(alt).run().catch(() => {});
@@ -593,9 +609,10 @@ export type LojaEmpresa = {
   agenda_intervalo_min: number;
   agenda_dias_semana: string;
   agenda_datas_fechadas: string | null;
+  agenda_campos_config: string | null;
   cep_origem: string | null;
   mostrar_frete_vitrine: number;
-  frete_provedor: 'CORREIOS' | 'CEPCERTO';
+  frete_provedor: 'CORREIOS' | 'CEPCERTO' | 'SEM_ENTREGA';
   cepcerto_public_key: string;
   tempo_sessao_minutos: number;
   nubank_pix_ativo: number;
@@ -627,8 +644,9 @@ export async function getLojaEmpresa(codigo: string): Promise<LojaEmpresa | null
               COALESCE(agenda_intervalo_min, 30) AS agenda_intervalo_min,
               COALESCE(agenda_dias_semana, '1,2,3,4,5') AS agenda_dias_semana,
               agenda_datas_fechadas,
+              agenda_campos_config,
               COALESCE(NULLIF(cep_origem, ''), '01001000') AS cep_origem,
-              CASE WHEN COALESCE(frete_provedor, 'CORREIOS') = 'CEPCERTO' THEN 0 ELSE COALESCE(mostrar_frete_vitrine, 1) END AS mostrar_frete_vitrine,
+              CASE WHEN COALESCE(frete_provedor, 'CORREIOS') IN ('CEPCERTO', 'SEM_ENTREGA') THEN 0 ELSE COALESCE(mostrar_frete_vitrine, 1) END AS mostrar_frete_vitrine,
               COALESCE(NULLIF(frete_provedor, ''), 'CORREIOS') AS frete_provedor,
               COALESCE(NULLIF(cepcerto_public_key, ''), 'pk_live_98e56b325596efba0c511533a46f05a3ceae960d091bc459') AS cepcerto_public_key,
               COALESCE(tempo_sessao_minutos, 10) AS tempo_sessao_minutos,

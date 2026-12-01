@@ -556,6 +556,74 @@ export async function listarProfissionaisAtivosPorServico(
   return todos || [];
 }
 
+export interface AgendaCampoConfig {
+  id: string;
+  ativo: boolean;
+  label: string;
+}
+
+export interface AgendaCampoValor {
+  id: string;
+  label: string;
+  valor: string;
+}
+
+export const AGENDA_CAMPOS_PADRAO: AgendaCampoConfig[] = [
+  { id: 'campo1', ativo: false, label: 'Raça do Pet' },
+  { id: 'campo2', ativo: false, label: 'Porte' },
+  { id: 'campo3', ativo: false, label: 'Peso' },
+  { id: 'campo4', ativo: false, label: 'Campo Personalizado 4' },
+  { id: 'campo5', ativo: false, label: 'Campo Personalizado 5' },
+  { id: 'campo6', ativo: false, label: 'Campo Personalizado 6' },
+];
+
+export function parseAgendaCamposConfig(raw?: string | null): AgendaCampoConfig[] {
+  let parsed: any[] = [];
+  if (raw) {
+    try {
+      const obj = JSON.parse(raw);
+      if (Array.isArray(obj)) parsed = obj;
+    } catch {
+      parsed = [];
+    }
+  }
+  const byId = new Map<string, any>();
+  for (const item of parsed) {
+    if (item && typeof item.id === 'string') {
+      byId.set(item.id, item);
+    }
+  }
+  return AGENDA_CAMPOS_PADRAO.map((def) => {
+    const salvo = byId.get(def.id);
+    const label =
+      salvo && typeof salvo.label === 'string' && salvo.label.trim()
+        ? salvo.label.trim().slice(0, 80)
+        : def.label;
+    return {
+      id: def.id,
+      ativo: Boolean(salvo?.ativo),
+      label,
+    };
+  });
+}
+
+export function parseAgendaCamposValores(raw?: string | null): AgendaCampoValor[] {
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    if (!Array.isArray(arr)) return [];
+    return arr
+      .filter((x) => x && typeof x.valor === 'string' && x.valor.trim())
+      .map((x) => ({
+        id: String(x.id ?? '').slice(0, 30),
+        label: String(x.label ?? x.id ?? 'Campo').trim().slice(0, 80),
+        valor: String(x.valor ?? '').trim().slice(0, 200),
+      }));
+  } catch {
+    return [];
+  }
+}
+
 export async function criarAgendamentoLoja(
   database: any,
   dados: {
@@ -566,6 +634,7 @@ export async function criarAgendamentoLoja(
     data: string;
     horaInicio: string;
     observacoes?: string;
+    camposPersonalizados?: AgendaCampoValor[];
     expedienteInicio?: string;
     expedienteFim?: string;
     diasSemanaFuncionamento?: string;
@@ -725,11 +794,22 @@ export async function criarAgendamentoLoja(
   }
 
   const obs = String(dados.observacoes ?? '').trim().slice(0, 400);
+  const camposLimpos = Array.isArray(dados.camposPersonalizados)
+    ? dados.camposPersonalizados
+        .map((c) => ({
+          id: String(c.id ?? '').trim().slice(0, 30),
+          label: String(c.label ?? '').trim().slice(0, 80),
+          valor: String(c.valor ?? '').trim().slice(0, 200),
+        }))
+        .filter((c) => c.id && c.label && c.valor)
+    : [];
+  const camposJson = camposLimpos.length > 0 ? JSON.stringify(camposLimpos) : null;
+
   const inserido = await database
     .prepare(
       `INSERT INTO agendamentos
-        (empresa_id, parceiro_id, servico_id, profissional_id, data, hora_inicio, hora_fim, duracao_minutos, preco, observacoes, status, visto_admin)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'AGENDADO', 0)
+        (empresa_id, parceiro_id, servico_id, profissional_id, data, hora_inicio, hora_fim, duracao_minutos, preco, observacoes, campos_personalizados, status, visto_admin)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'AGENDADO', 0)
        RETURNING id`,
     )
     .bind(
@@ -743,6 +823,7 @@ export async function criarAgendamentoLoja(
       duracao,
       servico.preco,
       obs || null,
+      camposJson,
     )
     .first<{ id: number }>();
 
@@ -2275,6 +2356,81 @@ export async function registrarPingVisitaLoja(
   } catch {
     // Ignora falha silenciosamente
   }
+}
+
+export interface StatusVencimentoProduto {
+  dataYmd: string;
+  dataBr: string;
+  diasRestantes: number;
+  status: 'VENCIDO' | 'VENCE_HOJE' | 'PROXIMO' | 'OK';
+  alerta: boolean;
+  texto: string;
+}
+
+/**
+ * Calcula quantos dias faltam para um produto vencer e sinaliza alerta com pelo menos
+ * 1 semana (7 dias) de antecedência (ou quando vence hoje / já está vencido).
+ */
+export function calcularStatusVencimentoProduto(
+  dataVencimento?: string | null,
+  hojeYmdRef?: string,
+  antecedenciaDias = 7,
+): StatusVencimentoProduto | null {
+  const ymd = String(dataVencimento ?? '').trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd);
+  if (!m) return null;
+
+  let hojeYmd = hojeYmdRef;
+  if (!hojeYmd || !/^\d{4}-\d{2}-\d{2}$/.test(hojeYmd)) {
+    const agoraLocal = new Date(Date.now() - 3 * 60 * 60 * 1000); // Horário de Brasília (UTC-3)
+    hojeYmd = agoraLocal.toISOString().slice(0, 10);
+  }
+  const mh = /^(\d{4})-(\d{2})-(\d{2})$/.exec(hojeYmd)!;
+
+  const utcVenc = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  const utcHoje = Date.UTC(Number(mh[1]), Number(mh[2]) - 1, Number(mh[3]));
+  const diasRestantes = Math.round((utcVenc - utcHoje) / 86_400_000);
+  const dataBr = `${m[3]}/${m[2]}/${m[1]}`;
+
+  if (diasRestantes < 0) {
+    const atraso = Math.abs(diasRestantes);
+    return {
+      dataYmd: ymd,
+      dataBr,
+      diasRestantes,
+      status: 'VENCIDO',
+      alerta: true,
+      texto: `Vencido há ${atraso} dia${atraso === 1 ? '' : 's'}`,
+    };
+  }
+  if (diasRestantes === 0) {
+    return {
+      dataYmd: ymd,
+      dataBr,
+      diasRestantes: 0,
+      status: 'VENCE_HOJE',
+      alerta: true,
+      texto: 'Vence hoje!',
+    };
+  }
+  if (diasRestantes <= antecedenciaDias) {
+    return {
+      dataYmd: ymd,
+      dataBr,
+      diasRestantes,
+      status: 'PROXIMO',
+      alerta: true,
+      texto: `Falta${diasRestantes === 1 ? '' : 'm'} ${diasRestantes} dia${diasRestantes === 1 ? '' : 's'}`,
+    };
+  }
+  return {
+    dataYmd: ymd,
+    dataBr,
+    diasRestantes,
+    status: 'OK',
+    alerta: false,
+    texto: `Faltam ${diasRestantes} dias`,
+  };
 }
 
 export function formatarDuracaoHumana(segundosRaw?: number | null): string {

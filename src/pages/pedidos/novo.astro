@@ -6,9 +6,22 @@ import { str, onlyDigits, parseNum, formatDoc, formatQty } from '../../lib/valid
 const u = Astro.locals.user!;
 
 const { results: clientes } = await db()
-  .prepare('SELECT id, nome, documento, cep FROM parceiros WHERE empresa_id = ? AND eh_cliente = 1 AND ativo = 1 ORDER BY nome COLLATE NOCASE')
+  .prepare(
+    'SELECT id, nome, documento, cep, logradouro, numero, complemento, bairro, cidade, uf FROM parceiros WHERE empresa_id = ? AND eh_cliente = 1 AND ativo = 1 ORDER BY nome COLLATE NOCASE',
+  )
   .bind(u.empresaId)
-  .all<{ id: number; nome: string; documento: string | null; cep: string | null }>();
+  .all<{
+    id: number;
+    nome: string;
+    documento: string | null;
+    cep: string | null;
+    logradouro: string | null;
+    numero: string | null;
+    complemento: string | null;
+    bairro: string | null;
+    cidade: string | null;
+    uf: string | null;
+  }>();
 
 const { results: produtos } = await db()
   .prepare('SELECT id, codigo, nome, unidade, preco_custo, preco_venda, estoque_atual FROM produtos WHERE empresa_id = ? AND ativo = 1 AND estoque_atual >= 1 ORDER BY nome COLLATE NOCASE')
@@ -70,7 +83,16 @@ if (Astro.request.method === 'POST') {
     const valorFrete = Math.max(0, parseNum(f.get('valor_frete'), 0));
     const freteModalidade = str(f, 'frete_modalidade', 60);
     const fretePrazoDias = Number(f.get('frete_prazo_dias')) || null;
-    const cepEntrega = onlyDigits(str(f, 'cep_entrega', 15));
+    const destinatarioNome = str(f, 'destinatario_nome', 140);
+    const entregaOutroEndereco = f.get('entrega_outro_endereco') === '1' ? 1 : 0;
+    const entregaCep = onlyDigits(str(f, 'entrega_cep', 15));
+    const entregaLogradouro = str(f, 'entrega_logradouro', 160);
+    const entregaNumero = str(f, 'entrega_numero', 30);
+    const entregaComplemento = str(f, 'entrega_complemento', 100);
+    const entregaBairro = str(f, 'entrega_bairro', 100);
+    const entregaCidade = str(f, 'entrega_cidade', 100);
+    const entregaUf = str(f, 'entrega_uf', 2).toUpperCase();
+    const cepEntrega = entregaOutroEndereco === 1 && entregaCep ? entregaCep : onlyDigits(str(f, 'cep_entrega', 15));
 
     const subtotalItens = itens.reduce((acc, it) => acc + it.quantidade * it.preco_unitario, 0);
     const totalPedido = Math.max(0, subtotalItens + valorFrete - valorDesconto);
@@ -78,8 +100,11 @@ if (Astro.request.method === 'POST') {
     const ped = await db()
       .prepare(
         `INSERT INTO loja_pedidos
-           (empresa_id, parceiro_id, valor_total, valor_desconto, valor_frete, frete_modalidade, frete_prazo_dias, cep_entrega, observacoes, status, origem, visto_admin)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'novo', 'INTERNO', 1) RETURNING id`,
+           (empresa_id, parceiro_id, valor_total, valor_desconto, valor_frete, frete_modalidade, frete_prazo_dias, cep_entrega,
+            destinatario_nome, entrega_outro_endereco, entrega_cep, entrega_logradouro, entrega_numero,
+            entrega_complemento, entrega_bairro, entrega_cidade, entrega_uf,
+            observacoes, status, origem, visto_admin)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'novo', 'INTERNO', 1) RETURNING id`,
       )
       .bind(
         u.empresaId,
@@ -90,6 +115,15 @@ if (Astro.request.method === 'POST') {
         freteModalidade || null,
         fretePrazoDias,
         cepEntrega || null,
+        destinatarioNome || null,
+        entregaOutroEndereco,
+        entregaOutroEndereco ? entregaCep || null : null,
+        entregaOutroEndereco ? entregaLogradouro || null : null,
+        entregaOutroEndereco ? entregaNumero || null : null,
+        entregaOutroEndereco ? entregaComplemento || null : null,
+        entregaOutroEndereco ? entregaBairro || null : null,
+        entregaOutroEndereco ? entregaCidade || null : null,
+        entregaOutroEndereco ? entregaUf || null : null,
         observacoes || null,
       )
       .first<{ id: number }>();
@@ -159,7 +193,12 @@ const rowsToRender: ItemPed[] = itens.length > 0 ? itens : [{ produto_id: 0, qua
           <select name="parceiro_id" id="sel-cliente" required>
             <option value="">— Selecione o cliente —</option>
             {clientes.map((c) => (
-              <option value={c.id} data-cep={c.cep ?? ''} selected={parceiroId === c.id}>
+              <option
+                value={c.id}
+                data-nome={c.nome}
+                data-cep={c.cep ?? ''}
+                selected={parceiroId === c.id}
+              >
                 {c.nome}{c.documento ? ` (${formatDoc(c.documento)})` : ''}{c.cep ? ` · CEP ${c.cep}` : ''}
               </option>
             ))}
@@ -214,7 +253,74 @@ const rowsToRender: ItemPed[] = itens.length > 0 ? itens : [{ produto_id: 0, qua
     </div>
 
     <div class="card">
-      <h2>🚚 Cálculo de Frete via Correios</h2>
+      <h2>🚚 Entrega, Destinatário e Cálculo de Frete</h2>
+      <div class="grid" style="margin-bottom:14px">
+        <div class="c7">
+          <label for="inp-dest-nome-ped">👤 Nome de quem vai receber a mercadoria (em caso de envio)</label>
+          <input
+            name="destinatario_nome"
+            id="inp-dest-nome-ped"
+            maxlength="140"
+            placeholder="Nome completo de quem receberá o pedido"
+          />
+        </div>
+        <div class="c5" style="display:flex;align-items:flex-end;padding-bottom:4px">
+          <label
+            class="check"
+            style="font-size:13.5px;font-weight:800;color:#0369a1;padding:8px 12px;background:#f0f9ff;border:1.5px solid #7dd3fc;border-radius:8px;cursor:pointer;width:100%"
+          >
+            <input type="checkbox" id="chk-outro-end-ped" name="entrega_outro_endereco" value="1" />
+            <span>ENTREGAR EM OUTRO ENDEREÇO</span>
+          </label>
+        </div>
+
+        <div
+          id="box-outro-end-ped"
+          class="c12"
+          style="display:none;padding:12px 14px;background:#f8fafc;border:1.5px solid #93c5fd;border-radius:10px"
+        >
+          <div style="font-size:13px;font-weight:800;color:#1e3a8a;margin-bottom:8px">
+            📍 Outro Endereço de Entrega (ao informar o CEP o frete é recalculado automaticamente)
+          </div>
+          <div class="grid">
+            <div class="c4">
+              <label>CEP de Entrega *</label>
+              <div class="row" style="gap:6px;flex-wrap:nowrap">
+                <input name="entrega_cep" id="inp-outro-cep-ped" maxlength="9" placeholder="00000-000" />
+                <button type="button" class="btn sec sm" id="btn-buscar-outro-cep-ped" style="white-space:nowrap">
+                  🔍 Buscar CEP
+                </button>
+              </div>
+            </div>
+            <div class="c8">
+              <label>Logradouro / Rua *</label>
+              <input name="entrega_logradouro" id="inp-outro-log-ped" maxlength="160" placeholder="Rua, Avenida..." />
+            </div>
+            <div class="c3">
+              <label>Número *</label>
+              <input name="entrega_numero" id="inp-outro-num-ped" maxlength="30" placeholder="Nº" />
+            </div>
+            <div class="c4">
+              <label>Complemento</label>
+              <input name="entrega_complemento" id="inp-outro-comp-ped" maxlength="100" placeholder="Apto, bloco..." />
+            </div>
+            <div class="c5">
+              <label>Bairro *</label>
+              <input name="entrega_bairro" id="inp-outro-bai-ped" maxlength="100" placeholder="Bairro" />
+            </div>
+            <div class="c9">
+              <label>Cidade *</label>
+              <input name="entrega_cidade" id="inp-outro-cid-ped" maxlength="100" placeholder="Cidade" />
+            </div>
+            <div class="c3">
+              <label>UF *</label>
+              <input name="entrega_uf" id="inp-outro-uf-ped" maxlength="2" placeholder="SP" style="text-transform:uppercase" />
+            </div>
+          </div>
+          <small id="msg-outro-cep-ped" class="muted" style="display:block;margin-top:6px"></small>
+        </div>
+      </div>
+
       <div class="grid">
         <div class="c3">
           <label>CEP de entrega</label>
@@ -279,6 +385,16 @@ const rowsToRender: ItemPed[] = itens.length > 0 ? itens : [{ produto_id: 0, qua
   const inpCepPed = document.getElementById('inp-cep-ped');
   const btnCalcFretePed = document.getElementById('btn-calc-frete-ped');
   const infoFretePed = document.getElementById('info-frete-ped');
+  const inpDestNomePed = document.getElementById('inp-dest-nome-ped');
+  const chkOutroEndPed = document.getElementById('chk-outro-end-ped');
+  const boxOutroEndPed = document.getElementById('box-outro-end-ped');
+  const inpOutroCepPed = document.getElementById('inp-outro-cep-ped');
+  const btnBuscarOutroCepPed = document.getElementById('btn-buscar-outro-cep-ped');
+  const inpOutroLogPed = document.getElementById('inp-outro-log-ped');
+  const inpOutroBaiPed = document.getElementById('inp-outro-bai-ped');
+  const inpOutroCidPed = document.getElementById('inp-outro-cid-ped');
+  const inpOutroUfPed = document.getElementById('inp-outro-uf-ped');
+  const msgOutroCepPed = document.getElementById('msg-outro-cep-ped');
   const totPed = document.getElementById('tot-ped');
   const fmt = (n) => Number(n || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
@@ -299,9 +415,77 @@ const rowsToRender: ItemPed[] = itens.length > 0 ? itens : [{ produto_id: 0, qua
   if (selCliente && inpCepPed) {
     selCliente.addEventListener('change', () => {
       const opt = selCliente.selectedOptions[0];
-      if (opt && opt.dataset.cep) {
+      if (opt && opt.dataset.nome && inpDestNomePed && !inpDestNomePed.value.trim()) {
+        inpDestNomePed.value = opt.dataset.nome;
+      }
+      if (opt && opt.dataset.cep && (!chkOutroEndPed || !chkOutroEndPed.checked)) {
         inpCepPed.value = opt.dataset.cep;
       }
+    });
+  }
+
+  async function buscarOutroCepPedERecalcular() {
+    if (!inpOutroCepPed) return;
+    const cep = String(inpOutroCepPed.value || '').replace(/\D/g, '');
+    if (cep.length !== 8) {
+      if (msgOutroCepPed) msgOutroCepPed.textContent = 'Informe um CEP válido com 8 dígitos.';
+      return;
+    }
+    const cepFmt = cep.slice(0, 5) + '-' + cep.slice(5);
+    inpOutroCepPed.value = cepFmt;
+    if (inpCepPed) inpCepPed.value = cepFmt;
+    if (msgOutroCepPed) msgOutroCepPed.textContent = '⏳ Buscando endereço e recalculando frete...';
+
+    try {
+      const resp = await fetch('/api/consulta-cep?cep=' + encodeURIComponent(cep));
+      const data = await resp.json();
+      if (resp.ok && data.ok && data.endereco) {
+        if (inpOutroLogPed && data.endereco.logradouro) inpOutroLogPed.value = data.endereco.logradouro;
+        if (inpOutroBaiPed && data.endereco.bairro) inpOutroBaiPed.value = data.endereco.bairro;
+        if (inpOutroCidPed && data.endereco.cidade) inpOutroCidPed.value = data.endereco.cidade;
+        if (inpOutroUfPed && data.endereco.uf) inpOutroUfPed.value = data.endereco.uf;
+        if (msgOutroCepPed) {
+          msgOutroCepPed.textContent =
+            '✓ Endereço localizado (' + (data.endereco.cidade || '') + '/' + (data.endereco.uf || '') + '). Recalculando frete...';
+        }
+      } else if (msgOutroCepPed) {
+        msgOutroCepPed.textContent = 'CEP não localizado automaticamente. Preencha o endereço manualmente.';
+      }
+    } catch {
+      if (msgOutroCepPed) msgOutroCepPed.textContent = 'Preencha o endereço manualmente.';
+    }
+
+    if (btnCalcFretePed) btnCalcFretePed.click();
+  }
+
+  if (chkOutroEndPed && boxOutroEndPed) {
+    chkOutroEndPed.addEventListener('change', () => {
+      const marcado = chkOutroEndPed.checked;
+      boxOutroEndPed.style.display = marcado ? 'block' : 'none';
+      if (marcado) {
+        const dOutro = inpOutroCepPed ? inpOutroCepPed.value.replace(/\D/g, '') : '';
+        if (dOutro.length === 8) {
+          buscarOutroCepPedERecalcular();
+        } else {
+          if (inpCepPed) inpCepPed.value = '';
+          if (infoFretePed) {
+            infoFretePed.textContent = '⚠️ Informe o CEP do outro endereço acima para recalcular o frete.';
+          }
+          if (inpOutroCepPed) setTimeout(() => inpOutroCepPed.focus(), 40);
+        }
+      } else {
+        const opt = selCliente && selCliente.selectedOptions[0];
+        if (opt && opt.dataset.cep && inpCepPed) {
+          inpCepPed.value = opt.dataset.cep;
+          if (btnCalcFretePed) btnCalcFretePed.click();
+        }
+      }
+    });
+  }
+  if (btnBuscarOutroCepPed) btnBuscarOutroCepPed.addEventListener('click', buscarOutroCepPedERecalcular);
+  if (inpOutroCepPed) {
+    inpOutroCepPed.addEventListener('input', () => {
+      if (inpOutroCepPed.value.replace(/\D/g, '').length === 8) buscarOutroCepPedERecalcular();
     });
   }
 

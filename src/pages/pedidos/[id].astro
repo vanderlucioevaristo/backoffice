@@ -296,6 +296,19 @@ const enderecoCompleto = [
   .filter(Boolean)
   .join(' · ');
 
+const enderecoEntregaAlternativo =
+  Number(pedido.entrega_outro_endereco || 0) === 1
+    ? [
+        [pedido.entrega_logradouro, pedido.entrega_numero].filter(Boolean).join(', '),
+        pedido.entrega_complemento,
+        pedido.entrega_bairro,
+        [pedido.entrega_cidade, pedido.entrega_uf].filter(Boolean).join('/'),
+        pedido.entrega_cep ? `CEP ${pedido.entrega_cep}` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : '';
+
 const somaItens = itens.reduce((acc, it) => acc + Number(it.subtotal), 0);
 ---
 <Layout title={`Pedido #${pedido.id}`} active="pedidos">
@@ -338,9 +351,34 @@ const somaItens = itens.reduce((acc, it) => acc + Number(it.subtotal), 0);
           <div>{[pedido.cliente_celular, pedido.cliente_telefone, pedido.cliente_email].filter(Boolean).join(' · ') || '—'}</div>
         </div>
         <div class="c12">
-          <label>Endereço cadastrado</label>
+          <label>Endereço cadastrado do cliente</label>
           <div>{enderecoCompleto || '—'}</div>
         </div>
+        {(pedido.destinatario_nome || enderecoEntregaAlternativo) && (
+          <div
+            class="c12"
+            style="padding:12px 14px;background:#f0f9ff;border:1px solid #bae6fd;border-radius:10px"
+          >
+            <div style="font-size:13px;font-weight:800;color:#0369a1;margin-bottom:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <span>🚚 Dados de Envio / Entrega</span>
+              {enderecoEntregaAlternativo && (
+                <span class="tag" style="background:#fef3c7;color:#92400e;font-weight:700">
+                  📍 Entregar em Outro Endereço
+                </span>
+              )}
+            </div>
+            {pedido.destinatario_nome && (
+              <div style="margin-bottom:4px">
+                <strong>Quem vai receber (Destinatário):</strong> {pedido.destinatario_nome}
+              </div>
+            )}
+            {enderecoEntregaAlternativo && (
+              <div>
+                <strong>Endereço de entrega:</strong> {enderecoEntregaAlternativo}
+              </div>
+            )}
+          </div>
+        )}
         {pedido.observacoes && (
           <div class="c12">
             <label>Observações do pedido</label>

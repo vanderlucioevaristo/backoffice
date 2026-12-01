@@ -62,6 +62,9 @@ const { results: pedidos } = await db()
   .prepare(
     `SELECT id, valor_total, COALESCE(valor_frete, 0) AS valor_frete,
             frete_modalidade, frete_prazo_dias, cep_entrega,
+            destinatario_nome, COALESCE(entrega_outro_endereco, 0) AS entrega_outro_endereco,
+            entrega_cep, entrega_logradouro, entrega_numero, entrega_complemento,
+            entrega_bairro, entrega_cidade, entrega_uf,
             COALESCE(pagamento_status, 'PENDENTE') AS pagamento_status,
             nubank_pix_copia_cola, nubank_link_pagamento,
             infinitepay_link_pagamento,
@@ -78,6 +81,15 @@ const { results: pedidos } = await db()
     frete_modalidade: string | null;
     frete_prazo_dias: number | null;
     cep_entrega: string | null;
+    destinatario_nome: string | null;
+    entrega_outro_endereco: number;
+    entrega_cep: string | null;
+    entrega_logradouro: string | null;
+    entrega_numero: string | null;
+    entrega_complemento: string | null;
+    entrega_bairro: string | null;
+    entrega_cidade: string | null;
+    entrega_uf: string | null;
     pagamento_status: string;
     nubank_pix_copia_cola: string | null;
     nubank_link_pagamento: string | null;
@@ -265,6 +277,29 @@ const baseUrl = `/loja/${empCodigo}`;
             </table>
           </div>
           {ped.observacoes && <div class="muted" style="margin-top:8px;font-size:13px">Obs.: {ped.observacoes}</div>}
+          {(ped.destinatario_nome || ped.entrega_outro_endereco === 1) && (
+            <div style="margin-top:8px;padding:9px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;font-size:12.5px">
+              {ped.destinatario_nome && (
+                <div>
+                  <strong>👤 Quem vai receber:</strong> {ped.destinatario_nome}
+                </div>
+              )}
+              {ped.entrega_outro_endereco === 1 && (
+                <div style="margin-top:2px">
+                  <strong>📍 Endereço de entrega (outro endereço):</strong>{' '}
+                  {[
+                    [ped.entrega_logradouro, ped.entrega_numero].filter(Boolean).join(', '),
+                    ped.entrega_complemento,
+                    ped.entrega_bairro,
+                    [ped.entrega_cidade, ped.entrega_uf].filter(Boolean).join('/'),
+                    ped.entrega_cep ? `CEP ${ped.entrega_cep}` : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       );
     })

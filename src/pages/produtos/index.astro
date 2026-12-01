@@ -1,6 +1,7 @@
 ---
 import Layout from '../../layouts/Layout.astro';
 import { db } from '../../lib/auth';
+import { calcularStatusVencimentoProduto } from '../../lib/empresa-service';
 import { formatMoney, formatQty } from '../../lib/validate';
 
 const u = Astro.locals.user!;
@@ -40,6 +41,7 @@ const { results } = await db()
   .prepare(
     `SELECT p.id, p.codigo, p.nome, p.categoria, p.marca, p.cor, p.peso_kg, p.unidade, p.foto,
             p.preco_custo, p.preco_venda, p.estoque_atual, p.estoque_minimo, p.ativo,
+            COALESCE(p.somente_retirada, 0) AS somente_retirada, p.data_vencimento,
             (SELECT GROUP_CONCAT(pa.nome, ', ')
                FROM produtos_fornecedores pf
                JOIN parceiros pa ON pa.id = pf.fornecedor_id AND pa.empresa_id = pf.empresa_id
@@ -107,6 +109,7 @@ const ok = sp.get('ok');
         {results.length === 0 && <tr><td colspan="8" class="muted">Nenhum produto encontrado.</td></tr>}
         {results.map((r) => {
           const baixo = r.estoque_minimo > 0 && r.estoque_atual <= r.estoque_minimo;
+          const venc = calcularStatusVencimentoProduto(r.data_vencimento);
           return (
             <tr>
               <td class="muted">{r.codigo || '—'}</td>
@@ -121,6 +124,27 @@ const ok = sp.get('ok');
                   )}
                   <div>
                     <a href={`/produtos/${r.id}`}>{r.nome}</a>
+                    {Number(r.somente_retirada) === 1 && (
+                      <span class="tag f" style="margin-left:6px" title="Este produto permite apenas retirada na loja">
+                        🏪 Somente retirada
+                      </span>
+                    )}
+                    {venc && (
+                      <span
+                        class="tag"
+                        style={`margin-left:6px;${
+                          venc.status === 'VENCIDO'
+                            ? 'background:#fee2e2;color:#b91c1c;font-weight:700'
+                            : venc.alerta
+                              ? 'background:#fef3c7;color:#92400e;font-weight:700'
+                              : 'background:#f1f5f9;color:#475569'
+                        }`}
+                        title={`Vencimento: ${venc.dataBr}`}
+                      >
+                        {venc.status === 'VENCIDO' ? '🚨 ' : venc.alerta ? '⚠️ ' : '📅 '}
+                        {venc.dataBr} ({venc.texto})
+                      </span>
+                    )}
                     {(r.categoria || r.marca || r.cor || r.peso_kg) && (
                       <div class="muted" style="font-size:12px">
                         {[

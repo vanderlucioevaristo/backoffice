@@ -127,7 +127,9 @@ const rowClienteCep = await db()
   .first<{ cep: string | null }>();
 const cepClienteLimpo = onlyDigits(rowClienteCep?.cep ?? '');
 const exibirFreteVitrine =
-  empresa.frete_provedor !== 'CEPCERTO' && (empresa.mostrar_frete_vitrine ?? 1) === 1;
+  empresa.frete_provedor !== 'CEPCERTO' &&
+  empresa.frete_provedor !== 'SEM_ENTREGA' &&
+  (empresa.mostrar_frete_vitrine ?? 1) === 1;
 
 function calcularResumoFreteProduto(
   item: {
@@ -135,9 +137,16 @@ function calcularResumoFreteProduto(
     comprimento_cm?: number | null;
     largura_cm?: number | null;
     altura_cm?: number | null;
+    somente_retirada?: number | null;
   },
   precoUnit: number,
 ): { curto: string; detalhado: string } {
+  if (empresa.frete_provedor === 'SEM_ENTREGA' || Number(item.somente_retirada ?? 0) === 1) {
+    return {
+      curto: '🏪 Somente retirada na loja',
+      detalhado: '🏪 Produto disponível somente para retirada na loja (sem envio).',
+    };
+  }
   if (!exibirFreteVitrine) return { curto: '', detalhado: '' };
   if (!/^\d{8}$/.test(cepClienteLimpo)) {
     return {
@@ -182,7 +191,8 @@ const { results: ofertas } = await db()
             COALESCE(p.peso_kg, 0.3) AS peso_kg,
             COALESCE(p.comprimento_cm, 16) AS comprimento_cm,
             COALESCE(p.largura_cm, 11) AS largura_cm,
-            COALESCE(p.altura_cm, 5) AS altura_cm
+            COALESCE(p.altura_cm, 5) AS altura_cm,
+            COALESCE(p.somente_retirada, 0) AS somente_retirada
        FROM loja_ofertas o
        JOIN produtos p ON p.id = o.produto_id AND p.empresa_id = o.empresa_id
       WHERE o.empresa_id = ?
@@ -215,6 +225,7 @@ const { results: ofertas } = await db()
     comprimento_cm: number;
     largura_cm: number;
     altura_cm: number;
+    somente_retirada: number;
   }>();
 
 const { results: produtos } = await db()
@@ -225,6 +236,7 @@ const { results: produtos } = await db()
             COALESCE(p.comprimento_cm, 16) AS comprimento_cm,
             COALESCE(p.largura_cm, 11) AS largura_cm,
             COALESCE(p.altura_cm, 5) AS altura_cm,
+            COALESCE(p.somente_retirada, 0) AS somente_retirada,
             o.preco_oferta, o.titulo_oferta
        FROM produtos p
        LEFT JOIN loja_ofertas o
@@ -253,6 +265,7 @@ const { results: produtos } = await db()
     comprimento_cm: number;
     largura_cm: number;
     altura_cm: number;
+    somente_retirada: number;
     preco_oferta: number | null;
     titulo_oferta: string | null;
   }>();

@@ -1,6 +1,7 @@
 ---
 import Layout from '../layouts/Layout.astro';
 import { db } from '../lib/auth';
+import { calcularStatusVencimentoProduto } from '../lib/empresa-service';
 import { str, parseNum, formatMoney, formatQty } from '../lib/validate';
 
 const u = Astro.locals.user!;
@@ -10,7 +11,9 @@ let erro = '';
 let okMsg = sp.get('ok') === '1' ? 'Movimentação de estoque registrada.' : '';
 
 const { results: produtos } = await db()
-  .prepare('SELECT id, codigo, nome, categoria, unidade, foto, estoque_atual, estoque_minimo, preco_custo, preco_venda FROM produtos WHERE empresa_id = ? AND ativo = 1 ORDER BY nome COLLATE NOCASE')
+  .prepare(
+    'SELECT id, codigo, nome, categoria, unidade, foto, estoque_atual, estoque_minimo, preco_custo, preco_venda, data_vencimento FROM produtos WHERE empresa_id = ? AND ativo = 1 ORDER BY nome COLLATE NOCASE',
+  )
   .bind(u.empresaId)
   .all<{
     id: number;
@@ -23,6 +26,7 @@ const { results: produtos } = await db()
     estoque_minimo: number;
     preco_custo: number;
     preco_venda: number;
+    data_vencimento: string | null;
   }>();
 
 if (Astro.request.method === 'POST') {
@@ -81,7 +85,19 @@ const filtroTipo = sp.get('tipo') ?? '';
 const buscaResumo = (sp.get('q') ?? '').trim().toLowerCase();
 const sitResumo = sp.get('sit') ?? '';
 
-const produtosResumo = produtos.filter((pr) => {
+const produtosComVenc = produtos.map((pr) => ({
+  ...pr,
+  venc: calcularStatusVencimentoProduto(pr.data_vencimento),
+}));
+
+const alertasVencimento = produtosComVenc
+  .filter((pr) => pr.venc && pr.venc.alerta)
+  .sort((a, b) => (a.venc?.diasRestantes ?? 9999) - (b.venc?.diasRestantes ?? 9999));
+
+const qtdVencidos = alertasVencimento.filter((pr) => pr.venc?.status === 'VENCIDO').length;
+const qtdProximosVenc = alertasVencimento.filter((pr) => pr.venc && pr.venc.status !== 'VENCIDO').length;
+
+const produtosResumo = produtosComVenc.filter((pr) => {
   if (buscaResumo) {
     const match =
       pr.nome.toLowerCase().includes(buscaResumo) ||
@@ -92,6 +108,8 @@ const produtosResumo = produtos.filter((pr) => {
   if (sitResumo === 'disponivel' && pr.estoque_atual < 1) return false;
   if (sitResumo === 'baixo' && !(pr.estoque_minimo > 0 && pr.estoque_atual <= pr.estoque_minimo)) return false;
   if (sitResumo === 'zerado' && pr.estoque_atual > 0) return false;
+  if (sitResumo === 'vencimento_alerta' && !(pr.venc && pr.venc.alerta)) return false;
+  if (sitResumo === 'com_vencimento' && !pr.venc) return false;
   return true;
 });
 const page = Math.max(1, Number(sp.get('p')) || 1);
@@ -141,17 +159,74 @@ const link = (p: number) => {
   {erro && <div class="msg err">{erro}</div>}
   {okMsg && <div class="msg ok">{okMsg}</div>}
 
+  {alertasVencimento.length > 0 && (
+    <div
+      class="card"
+      style={`border-left:5px solid ${qtdVencidos > 0 ? '#dc2626' : '#f59e0b'};background:${qtdVencidos > 0 ? '#fef2f2' : '#fffbeb'};border-color:${qtdVencidos > 0 ? '#fecaca' : '#fde68a'}`}
+    >
+      <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;gap:10px;flex-wrap:wrap">
+        <h2 style={`margin:0;color:${qtdVencidos > 0 ? '#991b1b' : '#92400e'}`}>
+          ⚠️ Alerta de Vencimento de Estoque (aviso com 7 dias de antecedência)
+        </h2>
+        <div class="row" style="gap:6px;margin:0">
+          {qtdVencidos > 0 && (
+            <span class="tag" style="background:#dc2626;color:#fff;font-weight:800">
+              🚨 {qtdVencidos} vencido(s)
+            </span>
+          )}
+          {qtdProximosVenc > 0 && (
+            <span class="tag" style="background:#f59e0b;color:#fff;font-weight:800">
+              ⏳ {qtdProximosVenc} vencendo em até 7 dias
+            </span>
+          )}
+          <a class="btn sec sm" href="/estoque?sit=vencimento_alerta">Filtrar na tabela</a>
+        </div>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:6px;max-height:180px;overflow-y:auto">
+        {alertasVencimento.map((pr) => (
+          <div
+            style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:7px 10px;background:#ffffff;border:1px solid #e2e8f0;border-radius:8px;font-size:13px"
+          >
+            <div>
+              <a href={`/produtos/${pr.id}`} style="font-weight:700;color:#0f172a">{pr.nome}</a>
+              {pr.codigo && <span class="muted"> ({pr.codigo})</span>}
+              <span class="muted"> · Estoque: <strong>{formatQty(pr.estoque_atual)} {pr.unidade}</strong></span>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px">
+              <span class="muted">Validade: <strong>{pr.venc!.dataBr}</strong></span>
+              <span
+                class="tag"
+                style={
+                  pr.venc!.status === 'VENCIDO'
+                    ? 'background:#fee2e2;color:#b91c1c;font-weight:800'
+                    : pr.venc!.status === 'VENCE_HOJE'
+                      ? 'background:#ffedd5;color:#c2410c;font-weight:800'
+                      : 'background:#fef3c7;color:#92400e;font-weight:800'
+                }
+              >
+                {pr.venc!.status === 'VENCIDO' ? '🚨 ' : '⚠️ '}
+                {pr.venc!.texto}
+              </span>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )}
+
   <div class="card">
     <div class="row" style="margin-bottom:10px">
       <h2 style="margin:0">Consulta Resumida de Estoque</h2>
       <span class="spacer"></span>
       <form method="get" class="row" style="margin:0;gap:8px">
         <input name="q" value={sp.get('q') ?? ''} placeholder="Filtrar produto, código ou categoria..." style="width:240px" />
-        <select name="sit" style="width:190px">
+        <select name="sit" style="width:230px">
           <option value="">Todos os saldos</option>
           <option value="disponivel" selected={sitResumo === 'disponivel'}>Com estoque (≥ 1)</option>
           <option value="baixo" selected={sitResumo === 'baixo'}>Estoque baixo</option>
           <option value="zerado" selected={sitResumo === 'zerado'}>Sem estoque (≤ 0)</option>
+          <option value="vencimento_alerta" selected={sitResumo === 'vencimento_alerta'}>⚠️ Vencidos / vencendo em ≤ 7 dias</option>
+          <option value="com_vencimento" selected={sitResumo === 'com_vencimento'}>📅 Com data de vencimento</option>
         </select>
         <button class="btn sec">Buscar</button>
         {(buscaResumo || sitResumo) && <a class="btn sec" href="/estoque">Limpar</a>}
@@ -165,6 +240,7 @@ const link = (p: number) => {
             <th>Produto</th>
             <th>Categoria</th>
             <th>Quantidade disponível em estoque</th>
+            <th>📅 Vencimento / Dias para vencer</th>
             <th>Estoque mín.</th>
             <th>Preço venda</th>
             <th></th>
@@ -172,13 +248,20 @@ const link = (p: number) => {
         </thead>
         <tbody>
           {produtosResumo.length === 0 && (
-            <tr><td colspan="6" class="muted">Nenhum produto encontrado.</td></tr>
+            <tr><td colspan="7" class="muted">Nenhum produto encontrado.</td></tr>
           )}
           {produtosResumo.map((pr) => {
             const baixo = pr.estoque_minimo > 0 && pr.estoque_atual <= pr.estoque_minimo;
             const sem = pr.estoque_atual <= 0;
+            const venc = pr.venc;
+            const rowBg =
+              venc?.status === 'VENCIDO'
+                ? 'background:#fff1f2'
+                : venc?.alerta
+                  ? 'background:#fffbeb'
+                  : '';
             return (
-              <tr>
+              <tr style={rowBg}>
                 <td>
                   <div class="row" style="gap:8px;flex-wrap:nowrap">
                     {pr.foto && (
@@ -203,6 +286,30 @@ const link = (p: number) => {
                     <span class="tag off" style="margin-left:6px">Sem estoque</span>
                   ) : (
                     baixo && <span class="tag f" style="margin-left:6px">Estoque baixo</span>
+                  )}
+                </td>
+                <td>
+                  {venc ? (
+                    <div>
+                      <div style="font-weight:700;font-size:13px">{venc.dataBr}</div>
+                      <span
+                        class="tag"
+                        style={
+                          venc.status === 'VENCIDO'
+                            ? 'background:#fee2e2;color:#b91c1c;font-weight:800'
+                            : venc.status === 'VENCE_HOJE'
+                              ? 'background:#ffedd5;color:#c2410c;font-weight:800'
+                              : venc.alerta
+                                ? 'background:#fef3c7;color:#92400e;font-weight:800'
+                                : 'background:#dcfce7;color:#166534;font-weight:700'
+                        }
+                      >
+                        {venc.status === 'VENCIDO' ? '🚨 ' : venc.alerta ? '⚠️ ' : '✓ '}
+                        {venc.texto}
+                      </span>
+                    </div>
+                  ) : (
+                    <span class="muted">—</span>
                   )}
                 </td>
                 <td class="muted">{formatQty(pr.estoque_minimo)} {pr.unidade}</td>

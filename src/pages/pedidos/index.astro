@@ -79,6 +79,9 @@ const qtdNaoVistos = Number(resumo?.nao_vistos ?? 0);
 const { results } = await db()
   .prepare(
     `SELECT p.id, p.valor_total, p.status, p.origem, p.criado_em,
+            p.frete_modalidade, p.forma_pagamento,
+            COALESCE(p.pagamento_status, 'PENDENTE') AS pagamento_status,
+            COALESCE(p.pagar_na_retirada, 0) AS pagar_na_retirada,
             COALESCE(p.visto_admin, 1) AS visto_admin,
             c.id AS cliente_id, c.nome AS cliente_nome, c.documento AS cliente_doc,
             COALESCE(c.celular, c.telefone) AS cliente_fone,
@@ -177,6 +180,9 @@ const statusLabel: Record<string, { txt: string; cls: string }> = {
         {results.map((r) => {
           const st = statusLabel[r.status] ?? { txt: r.status, cls: 'tag' };
           const ehNovoNaoVisto = Number(r.visto_admin ?? 1) === 0 && r.status !== 'cancelado';
+          const ehRetirada = /retirada/i.test(String(r.frete_modalidade ?? ''));
+          const vaiPagarNaRetirada =
+            Number(r.pagar_na_retirada ?? 0) === 1 || r.forma_pagamento === 'PAGAR_NA_RETIRADA';
           return (
             <tr style={ehNovoNaoVisto ? 'background:#fff1f2' : ''}>
               <td>
@@ -199,6 +205,31 @@ const statusLabel: Record<string, { txt: string; cls: string }> = {
               </td>
               <td>
                 <span class="muted" style="font-size:12px">{r.origem === 'INTERNO' ? 'Balcão / Interno' : 'Loja Virtual'}</span>
+                {ehRetirada && (
+                  <div style="margin-top:3px">
+                    {vaiPagarNaRetirada ? (
+                      <span
+                        class="tag"
+                        style={
+                          r.pagamento_status === 'PAGO'
+                            ? 'background:#dcfce7;color:#166534;font-weight:700;font-size:11px'
+                            : 'background:#fef3c7;color:#92400e;font-weight:800;font-size:11px;border:1px solid #f59e0b'
+                        }
+                        title="Cliente escolheu pagar na retirada na loja"
+                      >
+                        {r.pagamento_status === 'PAGO' ? '🏪✓ Pago (Retirada)' : '🏪💵 Pagar na Retirada'}
+                      </span>
+                    ) : (
+                      <span
+                        class="tag"
+                        style="background:#e0f2fe;color:#0369a1;font-weight:600;font-size:11px"
+                        title="Retirada na loja — cliente escolheu pagar no fechamento"
+                      >
+                        🏪 Retirada · Pgto Fechamento
+                      </span>
+                    )}
+                  </div>
+                )}
               </td>
               <td>{r.qtd_itens}</td>
               <td><strong>{formatMoney(r.valor_total)}</strong></td>

@@ -168,6 +168,9 @@ const tituloSininho =
             {user?.perfil === 'admin' && user?.empresaCodigo === 'vanderltda' && (
               <a href="/empresas" class={active === 'empresas' ? 'on' : ''}>Empresas</a>
             )}
+            {user?.empresaCodigo === 'vanderltda' && (
+              <a href="/comissoes" class={active === 'comissoes' ? 'on' : ''}>Comissões</a>
+            )}
             {user?.perfil === 'admin' && (
               <a href="/usuarios" class={active === 'usuarios' ? 'on' : ''}>Usuários</a>
             )}

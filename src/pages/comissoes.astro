@@ -1,0 +1,352 @@
+---
+import Layout from '../layouts/Layout.astro';
+import { db } from '../lib/auth';
+import { obterRelatorioComissoesEmpresas } from '../lib/empresa-service';
+import { formatDoc, formatMoney } from '../lib/validate';
+
+const u = Astro.locals.user!;
+if (u.empresaCodigo !== 'vanderltda') {
+  return Astro.redirect('/?erro=permissao');
+}
+
+const sp = Astro.url.searchParams;
+const agoraBr = new Date(Date.now() - 3 * 60 * 60 * 1000);
+const hojeYmd = agoraBr.toISOString().slice(0, 10);
+const inicioMesYmd = `${hojeYmd.slice(0, 7)}-01`;
+
+const tudoPeriodo = sp.get('periodo') === 'todos';
+const deParam = sp.get('de');
+const ateParam = sp.get('ate');
+const de = tudoPeriodo ? '' : deParam && /^\d{4}-\d{2}-\d{2}$/.test(deParam) ? deParam : inicioMesYmd;
+const ate = tudoPeriodo ? '' : ateParam && /^\d{4}-\d{2}-\d{2}$/.test(ateParam) ? ateParam : hojeYmd;
+const empresaFiltroId = Number(sp.get('empresa')) || 0;
+const modo = ['completa', 'resumido', 'detalhado'].includes(sp.get('modo') ?? '')
+  ? (sp.get('modo') as 'completa' | 'resumido' | 'detalhado')
+  : 'completa';
+
+const { results: todasEmpresas } = await db()
+  .prepare(
+    'SELECT id, codigo, razao_social, nome_fantasia, COALESCE(comissao_percentual, 0) AS comissao_percentual FROM empresas ORDER BY razao_social COLLATE NOCASE ASC',
+  )
+  .all<{
+    id: number;
+    codigo: string;
+    razao_social: string;
+    nome_fantasia: string | null;
+    comissao_percentual: number;
+  }>();
+
+const rel = await obterRelatorioComissoesEmpresas(db(), {
+  de,
+  ate,
+  empresaId: empresaFiltroId > 0 ? empresaFiltroId : undefined,
+});
+
+// Atalhos rápidos de período
+const dt7 = new Date(agoraBr.getTime() - 6 * 86_400_000).toISOString().slice(0, 10);
+const mesAntFim = new Date(Date.UTC(agoraBr.getUTCFullYear(), agoraBr.getUTCMonth(), 0));
+const mesAntIni = new Date(Date.UTC(mesAntFim.getUTCFullYear(), mesAntFim.getUTCMonth(), 1));
+const mesAntIniYmd = mesAntIni.toISOString().slice(0, 10);
+const mesAntFimYmd = mesAntFim.toISOString().slice(0, 10);
+const inicioAnoYmd = `${hojeYmd.slice(0, 4)}-01-01`;
+
+const fmtPct = (v: number) =>
+  `${Number(v || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}%`;
+
+const linkFiltro = (params: Record<string, string | number | undefined>) => {
+  const q = new URLSearchParams();
+  if (params.periodo) q.set('periodo', String(params.periodo));
+  if (params.de) q.set('de', String(params.de));
+  if (params.ate) q.set('ate', String(params.ate));
+  if (params.empresa && Number(params.empresa) > 0) q.set('empresa', String(params.empresa));
+  if (params.modo && params.modo !== 'completa') q.set('modo', String(params.modo));
+  const qs = q.toString();
+  return qs ? `/comissoes?${qs}` : '/comissoes';
+};
+
+const statusLabel: Record<string, string> = {
+  novo: 'Novo',
+  separacao: 'Em separação',
+  entregue: 'Entregue',
+  cancelado: 'Cancelado',
+};
+---
+<Layout title="Visualizador de Comissões" active="comissoes">
+  <style>
+    @media print {
+      .top, .no-print { display: none !important; }
+      .page { max-width: 100%; margin: 0; padding: 0; }
+      .card { border: 1px solid #cbd5e1; break-inside: avoid; }
+    }
+    .kpi-com-val {
+      font-size: 24px;
+      font-weight: 800;
+      margin: 4px 0 2px;
+      line-height: 1.15;
+    }
+  </style>
+
+  <div class="row" style="margin-bottom:12px">
+    <div>
+      <h1 style="margin-bottom:2px">💰 Visualizador de Comissões por Empresa</h1>
+      <span class="muted" style="font-size:13px">
+        Acompanhamento resumido e detalhado das comissões calculadas sobre as vendas de produtos (exceto pedidos cancelados e frete).
+      </span>
+    </div>
+    <span class="spacer"></span>
+    <span class="tag ok no-print">Acesso Exclusivo vanderltda</span>
+    <a class="btn sec no-print" href="/empresas">🏢 Configurar % nas Empresas</a>
+    <button type="button" class="btn sec no-print" onclick="window.print()">🖨️ Imprimir / PDF</button>
+  </div>
+
+  <!-- Filtros de período, empresa e modo de visualização -->
+  <form method="get" class="card no-print">
+    <div class="grid">
+      <div class="c3">
+        <label>Data inicial</label>
+        <input type="date" name="de" value={de} />
+      </div>
+      <div class="c3">
+        <label>Data final</label>
+        <input type="date" name="ate" value={ate} />
+      </div>
+      <div class="c3">
+        <label>Empresa</label>
+        <select name="empresa">
+          <option value="">Todas as empresas ({todasEmpresas.length})</option>
+          {todasEmpresas.map((e) => (
+            <option value={e.id} selected={empresaFiltroId === e.id}>
+              {e.nome_fantasia || e.razao_social} ({e.codigo}) — {fmtPct(e.comissao_percentual)}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div class="c3">
+        <label>Visualização</label>
+        <select name="modo">
+          <option value="completa" selected={modo === 'completa'}>📊 Resumido + Detalhado</option>
+          <option value="resumido" selected={modo === 'resumido'}>📋 Somente Resumido por Empresa</option>
+          <option value="detalhado" selected={modo === 'detalhado'}>🔎 Somente Detalhado por Pedido</option>
+        </select>
+      </div>
+      <div class="c12 row" style="gap:8px;align-items:center">
+        <button>🔎 Filtrar Comissões</button>
+        <span class="muted" style="font-size:12px;margin-left:6px">Atalhos:</span>
+        <a class="btn sec sm" href={linkFiltro({ de: hojeYmd, ate: hojeYmd, empresa: empresaFiltroId, modo })}>Hoje</a>
+        <a class="btn sec sm" href={linkFiltro({ de: dt7, ate: hojeYmd, empresa: empresaFiltroId, modo })}>Últimos 7 dias</a>
+        <a class="btn sec sm" href={linkFiltro({ de: inicioMesYmd, ate: hojeYmd, empresa: empresaFiltroId, modo })}>Mês atual</a>
+        <a class="btn sec sm" href={linkFiltro({ de: mesAntIniYmd, ate: mesAntFimYmd, empresa: empresaFiltroId, modo })}>Mês anterior</a>
+        <a class="btn sec sm" href={linkFiltro({ de: inicioAnoYmd, ate: hojeYmd, empresa: empresaFiltroId, modo })}>Ano atual</a>
+        <a class="btn sec sm" href={linkFiltro({ periodo: 'todos', empresa: empresaFiltroId, modo })}>Todo o período</a>
+      </div>
+    </div>
+  </form>
+
+  <!-- KPIs Resumo Geral do Período -->
+  <div class="grid">
+    <div class="card c3" style="border-left:4px solid #059669">
+      <div class="muted" style="font-size:12.5px;font-weight:700">💰 Total de Comissões</div>
+      <div class="kpi-com-val" style="color:#047857">{formatMoney(rel.resumoGeral.totalComissao)}</div>
+      <div class="muted" style="font-size:11.5px">
+        {de || ate ? `Período: ${de ? de.split('-').reverse().join('/') : 'início'} a ${ate ? ate.split('-').reverse().join('/') : 'hoje'}` : 'Todo o período'}
+      </div>
+    </div>
+    <div class="card c3" style="border-left:4px solid #2563eb">
+      <div class="muted" style="font-size:12.5px;font-weight:700">🛒 Vendas (Base de Cálculo)</div>
+      <div class="kpi-com-val" style="color:#1d4ed8">{formatMoney(rel.resumoGeral.totalVendasProdutos)}</div>
+      <div class="muted" style="font-size:11.5px">
+        Total c/ frete: {formatMoney(rel.resumoGeral.totalPedidosValor)}
+      </div>
+    </div>
+    <div class="card c3" style="border-left:4px solid #7c3aed">
+      <div class="muted" style="font-size:12.5px;font-weight:700">📦 Pedidos Contabilizados</div>
+      <div class="kpi-com-val" style="color:#6d28d9">{rel.resumoGeral.totalPedidos}</div>
+      <div class="muted" style="font-size:11.5px">Pedidos ativos (não cancelados)</div>
+    </div>
+    <div class="card c3" style="border-left:4px solid #0284c7">
+      <div class="muted" style="font-size:12.5px;font-weight:700">🏢 Empresas com Vendas</div>
+      <div class="kpi-com-val" style="color:#0369a1">
+        {rel.resumoGeral.qtdEmpresasComMovimento}{' '}
+        <span style="font-size:14px;font-weight:500;color:#64748b">/ {rel.porEmpresa.length}</span>
+      </div>
+      <div class="muted" style="font-size:11.5px">Empresas com pedidos no período</div>
+    </div>
+  </div>
+
+  <!-- Bloco 1: Visão Resumida por Empresa -->
+  {(modo === 'completa' || modo === 'resumido') && (
+    <div class="card" style="border-left:4px solid #059669">
+      <div class="row" style="margin-bottom:10px">
+        <div>
+          <h2 style="margin:0">📋 Resumo de Comissões por Empresa</h2>
+          <small class="muted">
+            Consolidado por empresa no período selecionado. Clique no nome de uma empresa para abrir o detalhamento somente dela.
+          </small>
+        </div>
+      </div>
+
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Empresa</th>
+              <th>CNPJ</th>
+              <th style="text-align:center">% Comissão</th>
+              <th style="text-align:center">Pedidos</th>
+              <th style="text-align:right">Vendas (Base)</th>
+              <th style="text-align:right">Frete</th>
+              <th style="text-align:right">Total Pedidos</th>
+              <th style="text-align:right">💰 Comissão (R$)</th>
+              <th class="no-print"></th>
+            </tr>
+          </thead>
+          <tbody>
+            {rel.porEmpresa.length === 0 ? (
+              <tr><td colspan="9" class="muted">Nenhuma empresa encontrada.</td></tr>
+            ) : (
+              rel.porEmpresa.map((e) => (
+                <tr>
+                  <td>
+                    <a
+                      href={linkFiltro({
+                        periodo: tudoPeriodo ? 'todos' : undefined,
+                        de: tudoPeriodo ? undefined : de,
+                        ate: tudoPeriodo ? undefined : ate,
+                        empresa: e.empresaId,
+                        modo: 'completa',
+                      })}
+                      style="font-weight:700"
+                    >
+                      {e.nomeFantasia || e.razaoSocial}
+                    </a>
+                    <div class="muted" style="font-size:11.5px">
+                      <code>{e.codigo}</code>
+                      {e.nomeFantasia && e.nomeFantasia !== e.razaoSocial ? ` · ${e.razaoSocial}` : ''}
+                    </div>
+                  </td>
+                  <td class="muted" style="white-space:nowrap">{e.cnpj ? formatDoc(e.cnpj) : '—'}</td>
+                  <td style="text-align:center">
+                    <span
+                      class="tag"
+                      style={
+                        e.comissaoPercentual > 0
+                          ? 'background:#dcfce7;color:#166534;font-weight:800'
+                          : 'background:#f1f5f9;color:#64748b'
+                      }
+                    >
+                      {fmtPct(e.comissaoPercentual)}
+                    </span>
+                  </td>
+                  <td style="text-align:center"><strong>{e.qtdPedidos}</strong></td>
+                  <td style="text-align:right">{formatMoney(e.totalVendasProdutos)}</td>
+                  <td style="text-align:right" class="muted">{formatMoney(e.totalFrete)}</td>
+                  <td style="text-align:right">{formatMoney(e.totalPedidosValor)}</td>
+                  <td style="text-align:right;font-weight:800;color:#047857;font-size:15px">
+                    {formatMoney(e.totalComissao)}
+                  </td>
+                  <td class="no-print" style="white-space:nowrap;text-align:right">
+                    <a class="btn sec sm" href={`/empresas?editar=${e.empresaId}`} title="Alterar percentual de comissão">
+                      ✏️ %
+                    </a>
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+          {rel.porEmpresa.length > 0 && (
+            <tfoot>
+              <tr style="background:#f8fafc;font-weight:800">
+                <td colspan="3">TOTAL GERAL DO PERÍODO</td>
+                <td style="text-align:center">{rel.resumoGeral.totalPedidos}</td>
+                <td style="text-align:right">{formatMoney(rel.resumoGeral.totalVendasProdutos)}</td>
+                <td style="text-align:right">{formatMoney(rel.resumoGeral.totalFrete)}</td>
+                <td style="text-align:right">{formatMoney(rel.resumoGeral.totalPedidosValor)}</td>
+                <td style="text-align:right;color:#047857;font-size:15.5px">
+                  {formatMoney(rel.resumoGeral.totalComissao)}
+                </td>
+                <td class="no-print"></td>
+              </tr>
+            </tfoot>
+          )}
+        </table>
+      </div>
+    </div>
+  )}
+
+  <!-- Bloco 2: Visão Detalhada Pedido a Pedido -->
+  {(modo === 'completa' || modo === 'detalhado') && (
+    <div class="card" style="border-left:4px solid #2563eb">
+      <div class="row" style="margin-bottom:10px">
+        <div>
+          <h2 style="margin:0">🔎 Detalhamento de Comissões por Pedido ({rel.detalhado.length})</h2>
+          <small class="muted">
+            Cada venda contabilizada no período com a respectiva base de cálculo, percentual aplicado e valor de comissão.
+          </small>
+        </div>
+      </div>
+
+      {rel.detalhado.length === 0 ? (
+        <p class="muted" style="margin:6px 0 0">Nenhum pedido encontrado para o período e empresa selecionados.</p>
+      ) : (
+        <div class="tbl-wrap" style="max-height:520px;overflow-y:auto">
+          <table>
+            <thead>
+              <tr>
+                <th>Pedido</th>
+                <th>Data / Hora</th>
+                <th>Empresa</th>
+                <th>Cliente</th>
+                <th>Situação</th>
+                <th style="text-align:right">Vendas (Base)</th>
+                <th style="text-align:right">Frete</th>
+                <th style="text-align:right">Total</th>
+                <th style="text-align:center">% Com.</th>
+                <th style="text-align:right">💰 Comissão</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rel.detalhado.map((d) => (
+                <tr>
+                  <td><strong>#{d.pedidoId}</strong></td>
+                  <td class="muted" style="white-space:nowrap;font-size:12.5px">{d.criadoEm}</td>
+                  <td>
+                    <strong>{d.empresaNome}</strong>
+                    <div class="muted" style="font-size:11px"><code>{d.empresaCodigo}</code></div>
+                  </td>
+                  <td>{d.clienteNome}</td>
+                  <td>
+                    <span class="tag" style="background:#f1f5f9;color:#334155">
+                      {statusLabel[d.status] ?? d.status}
+                    </span>
+                    {d.pagamentoStatus === 'PAGO' && (
+                      <span class="tag" style="background:#dcfce7;color:#166534;margin-left:4px">Pago</span>
+                    )}
+                  </td>
+                  <td style="text-align:right">{formatMoney(d.valorProdutos)}</td>
+                  <td style="text-align:right" class="muted">{formatMoney(d.valorFrete)}</td>
+                  <td style="text-align:right">{formatMoney(d.valorTotal)}</td>
+                  <td style="text-align:center">{fmtPct(d.comissaoPercentual)}</td>
+                  <td style="text-align:right;font-weight:800;color:#047857">
+                    {formatMoney(d.valorComissao)}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+            <tfoot>
+              <tr style="background:#f8fafc;font-weight:800">
+                <td colspan="5">TOTAL DETALHADO ({rel.detalhado.length} pedido(s))</td>
+                <td style="text-align:right">{formatMoney(rel.resumoGeral.totalVendasProdutos)}</td>
+                <td style="text-align:right">{formatMoney(rel.resumoGeral.totalFrete)}</td>
+                <td style="text-align:right">{formatMoney(rel.resumoGeral.totalPedidosValor)}</td>
+                <td></td>
+                <td style="text-align:right;color:#047857;font-size:15px">
+                  {formatMoney(rel.resumoGeral.totalComissao)}
+                </td>
+              </tr>
+            </tfoot>
+          </table>
+        </div>
+      )}
+    </div>
+  )}
+</Layout>

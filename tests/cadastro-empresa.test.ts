@@ -18,6 +18,10 @@ import {
   parseAgendaCamposConfig,
   parseAgendaCamposValores,
   calcularStatusVencimentoProduto,
+  normalizarPerfilInstagram,
+  listarFotosInstagramAleatorias,
+  misturarCarrosselOfertasEInstagram,
+  obterRelatorioComissoesEmpresas,
   listarVisaoAgendaCliente,
   contarNotificacoesAgendamentoBackoffice,
   contarNotificacoesPedidosBackoffice,
@@ -961,5 +965,91 @@ describe('Cadastro de Empresa com Usuário (Banco Temporário Isolado)', () => {
     assert.equal(vVencido!.diasRestantes, -3);
     assert.equal(vVencido!.status, 'VENCIDO');
     assert.equal(vVencido!.alerta, true);
+
+    // Verifica integração com Instagram: normalização do perfil, sorteio de fotos e mistura aleatória no carrossel de ofertas
+    const perf1 = normalizarPerfilInstagram('@minhalojaoficial');
+    assert.equal(perf1.handle, '@minhalojaoficial');
+    assert.equal(perf1.url, 'https://instagram.com/minhalojaoficial');
+
+    const perf2 = normalizarPerfilInstagram('https://www.instagram.com/petshop_feliz/?hl=pt-br');
+    assert.equal(perf2.handle, '@petshop_feliz');
+    assert.equal(perf2.url, 'https://instagram.com/petshop_feliz');
+
+    await ctx.d1
+      .prepare(
+        `INSERT INTO instagram_fotos (empresa_id, imagem_url, legenda, permalink, origem, ativa)
+         VALUES (?, 'https://exemplo.com/foto1.jpg', 'Foto 1', 'https://instagram.com/p/1', 'MANUAL', 1),
+                (?, 'https://exemplo.com/foto2.jpg', 'Foto 2', 'https://instagram.com/p/2', 'API', 1),
+                (?, 'https://exemplo.com/foto3.jpg', 'Foto 3', 'https://instagram.com/p/3', 'API', 1)`,
+      )
+      .bind(empId, empId, empId)
+      .run();
+
+    const fotosSorteadas = await listarFotosInstagramAleatorias(ctx.d1, empId, 2);
+    assert.equal(fotosSorteadas.length, 2);
+
+    const mix = misturarCarrosselOfertasEInstagram(
+      [{ id: 1, nome: 'Oferta A' }, { id: 2, nome: 'Oferta B' }],
+      fotosSorteadas,
+    );
+    assert.equal(mix.length, 4);
+    assert.equal(mix.filter((x) => x.tipo === 'OFERTA').length, 2);
+    assert.equal(mix.filter((x) => x.tipo === 'INSTAGRAM').length, 2);
+
+    // Verifica percentual de comissão por empresa e relatório resumido/detalhado de comissões em um período
+    const empCom = await registrarEmpresaComUsuario(ctx.d1, {
+      codigo: 'parceiracomissao',
+      razao: 'PARCEIRA COMISSAO LTDA',
+      fantasia: 'Loja Parceira',
+      comissaoPercentual: 7.5,
+      nome: 'Admin Parceira',
+      login: 'adminparc',
+      senha: 'SenhaForte123!',
+    });
+    assert.equal(empCom.ok, true);
+
+    const cliCom = await ctx.d1
+      .prepare("INSERT INTO parceiros (empresa_id, tipo_pessoa, eh_cliente, nome, ativo) VALUES (?, 'F', 1, 'Cliente Comissao', 1) RETURNING id")
+      .bind(empCom.empresaId!)
+      .first<{ id: number }>();
+
+    // Pedido 1 (dentro do período): Total R$ 220,00 com Frete R$ 20,00 -> Base R$ 200,00 * 7.5% = R$ 15,00
+    await ctx.d1
+      .prepare(
+        `INSERT INTO loja_pedidos (empresa_id, parceiro_id, valor_total, valor_frete, status, criado_em)
+         VALUES (?, ?, 220.00, 20.00, 'entregue', '2026-12-01 10:00:00')`,
+      )
+      .bind(empCom.empresaId!, cliCom!.id)
+      .run();
+    // Pedido 2 (cancelado -> não deve entrar na comissão)
+    await ctx.d1
+      .prepare(
+        `INSERT INTO loja_pedidos (empresa_id, parceiro_id, valor_total, valor_frete, status, criado_em)
+         VALUES (?, ?, 500.00, 0, 'cancelado', '2026-12-01 11:00:00')`,
+      )
+      .bind(empCom.empresaId!, cliCom!.id)
+      .run();
+    // Pedido 3 (fora do período -> não deve entrar no filtro)
+    await ctx.d1
+      .prepare(
+        `INSERT INTO loja_pedidos (empresa_id, parceiro_id, valor_total, valor_frete, status, criado_em)
+         VALUES (?, ?, 100.00, 0, 'entregue', '2026-11-15 09:00:00')`,
+      )
+      .bind(empCom.empresaId!, cliCom!.id)
+      .run();
+
+    const relCom = await obterRelatorioComissoesEmpresas(ctx.d1, {
+      de: '2026-12-01',
+      ate: '2026-12-31',
+      empresaId: empCom.empresaId!,
+    });
+    assert.equal(relCom.resumoGeral.totalPedidos, 1);
+    assert.equal(relCom.resumoGeral.totalVendasProdutos, 200);
+    assert.equal(relCom.resumoGeral.totalComissao, 15);
+    assert.equal(relCom.porEmpresa.length, 1);
+    assert.equal(relCom.porEmpresa[0].comissaoPercentual, 7.5);
+    assert.equal(relCom.porEmpresa[0].totalComissao, 15);
+    assert.equal(relCom.detalhado.length, 1);
+    assert.equal(relCom.detalhado[0].valorComissao, 15);
   });
 });

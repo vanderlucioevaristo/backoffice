@@ -310,6 +310,9 @@ const enderecoEntregaAlternativo =
     : '';
 
 const somaItens = itens.reduce((acc, it) => acc + Number(it.subtotal), 0);
+const ehPedidoRetirada = /retirada/i.test(String(pedido.frete_modalidade ?? ''));
+const vaiPagarNaRetirada =
+  Number(pedido.pagar_na_retirada ?? 0) === 1 || pedido.forma_pagamento === 'PAGAR_NA_RETIRADA';
 ---
 <Layout title={`Pedido #${pedido.id}`} active="pedidos">
   <div class="row">
@@ -332,6 +335,41 @@ const somaItens = itens.reduce((acc, it) => acc + Number(it.subtotal), 0);
   {ok === 'status' && emailFlag === 'sem_email' && (
     <div class="msg err" style="background:#fef3c7;color:#92400e;border-color:#fde68a">
       ⚠️ Situação do pedido atualizada, porém o cliente <strong>{pedido.cliente_nome}</strong> não possui um endereço de e-mail válido cadastrado para receber a notificação.
+    </div>
+  )}
+
+  {ehPedidoRetirada && (
+    <div
+      class="card"
+      style={
+        vaiPagarNaRetirada
+          ? pedido.pagamento_status === 'PAGO'
+            ? 'border-left:5px solid #16a34a;background:#f0fdf4;border-color:#86efac;padding:14px 16px'
+            : 'border-left:5px solid #d97706;background:#fffbeb;border-color:#fcd34d;padding:14px 16px'
+          : 'border-left:5px solid #0284c7;background:#f0f9ff;border-color:#bae6fd;padding:14px 16px'
+      }
+    >
+      {vaiPagarNaRetirada ? (
+        pedido.pagamento_status === 'PAGO' ? (
+          <div style="color:#166534;font-size:14.5px">
+            <strong>🏪✅ Retirada na Loja — Pagamento na Retirada já confirmado!</strong>{' '}
+            O cliente havia escolhido pagar na retirada e o recebimento de <strong>{formatMoney(pedido.valor_total)}</strong> já consta como <strong>PAGO</strong>.
+          </div>
+        ) : (
+          <div style="color:#92400e;font-size:14.5px">
+            <strong>🏪💵 ATENÇÃO — PAGAMENTO NA RETIRADA:</strong>{' '}
+            Este pedido é de <strong>Retirada na Loja</strong> e o cliente escolheu <strong>PAGAR NA RETIRADA</strong>. Cobrar{' '}
+            <strong>{formatMoney(pedido.valor_total)}</strong> no balcão quando o cliente vier retirar a mercadoria!
+          </div>
+        )
+      ) : (
+        <div style="color:#0369a1;font-size:14px">
+          <strong>🏪 Retirada na Loja — Pagamento no Fechamento:</strong>{' '}
+          O cliente escolheu <strong>pagar no fechamento do pedido</strong> (não será pago na retirada).{' '}
+          Status atual do pagamento:{' '}
+          <strong>{pedido.pagamento_status === 'PAGO' ? '✓ PAGO' : '⏳ Aguardando confirmação'}</strong>.
+        </div>
+      )}
     </div>
   )}
 

@@ -31,6 +31,7 @@ export async function ensureSchema(): Promise<void> {
         razao_social TEXT NOT NULL,
         nome_fantasia TEXT,
         cnpj TEXT,
+        comissao_percentual REAL NOT NULL DEFAULT 0,
         ativa INTEGER NOT NULL DEFAULT 1,
         criado_em TEXT NOT NULL DEFAULT (datetime('now')),
         loja_nome TEXT,
@@ -349,6 +350,19 @@ export async function ensureSchema(): Promise<void> {
         profissional_id INTEGER NOT NULL REFERENCES profissionais(id) ON DELETE CASCADE,
         PRIMARY KEY (empresa_id, servico_id, profissional_id)
       )`,
+      `CREATE TABLE IF NOT EXISTS instagram_fotos (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        empresa_id INTEGER NOT NULL REFERENCES empresas(id) ON DELETE CASCADE,
+        instagram_media_id TEXT,
+        imagem_url TEXT NOT NULL,
+        legenda TEXT,
+        permalink TEXT,
+        origem TEXT NOT NULL DEFAULT 'API',
+        ativa INTEGER NOT NULL DEFAULT 1,
+        publicado_em TEXT,
+        criado_em TEXT NOT NULL DEFAULT (datetime('now')),
+        UNIQUE (empresa_id, instagram_media_id)
+      )`,
     ];
 
     for (const sql of tables) {
@@ -457,6 +471,13 @@ export async function ensureSchema(): Promise<void> {
       "ALTER TABLE empresas ADD COLUMN agenda_campos_config TEXT",
       "ALTER TABLE agendamentos ADD COLUMN campos_personalizados TEXT",
       "ALTER TABLE produtos ADD COLUMN data_vencimento TEXT",
+      "ALTER TABLE empresas ADD COLUMN instagram_carrossel_ativo INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE empresas ADD COLUMN instagram_perfil TEXT",
+      "ALTER TABLE empresas ADD COLUMN instagram_access_token TEXT",
+      "ALTER TABLE empresas ADD COLUMN instagram_carrossel_limite INTEGER NOT NULL DEFAULT 6",
+      "ALTER TABLE empresas ADD COLUMN instagram_ultima_sinc TEXT",
+      "ALTER TABLE loja_pedidos ADD COLUMN pagar_na_retirada INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE empresas ADD COLUMN comissao_percentual REAL NOT NULL DEFAULT 0",
     ];
     for (const alt of alters) {
       await database.prepare(alt).run().catch(() => {});
@@ -626,6 +647,11 @@ export type LojaEmpresa = {
   infinitepay_ativo: number;
   infinitepay_handle: string | null;
   infinitepay_api_key: string | null;
+  instagram_carrossel_ativo: number;
+  instagram_perfil: string | null;
+  instagram_access_token: string | null;
+  instagram_carrossel_limite: number;
+  instagram_ultima_sinc: string | null;
 };
 
 export async function getLojaEmpresa(codigo: string): Promise<LojaEmpresa | null> {
@@ -660,7 +686,12 @@ export async function getLojaEmpresa(codigo: string): Promise<LojaEmpresa | null
               nupay_merchant_token,
               COALESCE(infinitepay_ativo, 0) AS infinitepay_ativo,
               infinitepay_handle,
-              infinitepay_api_key
+              infinitepay_api_key,
+              COALESCE(instagram_carrossel_ativo, 0) AS instagram_carrossel_ativo,
+              COALESCE(NULLIF(instagram_perfil, ''), rodape_instagram) AS instagram_perfil,
+              instagram_access_token,
+              COALESCE(instagram_carrossel_limite, 6) AS instagram_carrossel_limite,
+              instagram_ultima_sinc
          FROM empresas
         WHERE codigo = ? AND ativa = 1`,
     )

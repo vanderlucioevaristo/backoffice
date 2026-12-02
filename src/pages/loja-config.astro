@@ -7,6 +7,7 @@ import {
   DIAS_SEMANA_LABELS,
   normalizarHandleInfinitePay,
   parseAgendaCamposConfig,
+  sincronizarFotosInstagramEmpresa,
   validarUrlExternaSegura,
 } from '../lib/empresa-service';
 import { onlyDigits, str } from '../lib/validate';
@@ -18,6 +19,8 @@ let erro = '';
 let ok = false;
 let msgEmailTeste = '';
 let emailTesteOk = false;
+let msgInstagram = '';
+let instagramOk = false;
 
 let emp = await db()
   .prepare(
@@ -53,7 +56,12 @@ let emp = await db()
             COALESCE(email_notificacoes_ativo, 1) AS email_notificacoes_ativo,
             resend_api_key,
             COALESCE(NULLIF(email_remetente, ''), 'onboarding@resend.dev') AS email_remetente,
-            email_webhook_url
+            email_webhook_url,
+            COALESCE(instagram_carrossel_ativo, 0) AS instagram_carrossel_ativo,
+            COALESCE(NULLIF(instagram_perfil, ''), rodape_instagram) AS instagram_perfil,
+            instagram_access_token,
+            COALESCE(instagram_carrossel_limite, 6) AS instagram_carrossel_limite,
+            instagram_ultima_sinc
        FROM empresas WHERE id = ?`,
   )
   .bind(u.empresaId)
@@ -134,6 +142,13 @@ if (Astro.request.method === 'POST') {
   const resendApiKey = str(f, 'resend_api_key', 240);
   const emailRemetente = str(f, 'email_remetente', 140) || 'onboarding@resend.dev';
   const emailWebhookUrl = str(f, 'email_webhook_url', 400);
+  const instagramCarrosselAtivo = f.get('instagram_carrossel_ativo') ? 1 : 0;
+  const instagramPerfil = str(f, 'instagram_perfil', 160);
+  const instagramAccessToken = str(f, 'instagram_access_token', 500);
+  const instagramCarrosselLimite = Math.max(
+    1,
+    Math.min(20, Math.round(Number(f.get('instagram_carrossel_limite')) || 6)),
+  );
 
   if (
     lojaLogo &&
@@ -166,7 +181,8 @@ if (Astro.request.method === 'POST') {
                 nubank_chave_pix = ?, nubank_cidade_pix = ?, nubank_link_padrao = ?,
                 nupay_merchant_key = ?, nupay_merchant_token = ?,
                 infinitepay_ativo = ?, infinitepay_handle = ?, infinitepay_api_key = ?,
-                email_notificacoes_ativo = ?, resend_api_key = ?, email_remetente = ?, email_webhook_url = ?
+                email_notificacoes_ativo = ?, resend_api_key = ?, email_remetente = ?, email_webhook_url = ?,
+                instagram_carrossel_ativo = ?, instagram_perfil = ?, instagram_access_token = ?, instagram_carrossel_limite = ?
           WHERE id = ?`,
       )
       .bind(
@@ -218,6 +234,10 @@ if (Astro.request.method === 'POST') {
         resendApiKey || null,
         emailRemetente,
         emailWebhookUrl || null,
+        instagramCarrosselAtivo,
+        instagramPerfil || null,
+        instagramAccessToken || null,
+        instagramCarrosselLimite,
         u.empresaId,
       )
       .run();
@@ -271,6 +291,10 @@ if (Astro.request.method === 'POST') {
       resend_api_key: resendApiKey,
       email_remetente: emailRemetente,
       email_webhook_url: emailWebhookUrl,
+      instagram_carrossel_ativo: instagramCarrosselAtivo,
+      instagram_perfil: instagramPerfil,
+      instagram_access_token: instagramAccessToken,
+      instagram_carrossel_limite: instagramCarrosselLimite,
     };
     ok = true;
 
@@ -286,8 +310,68 @@ if (Astro.request.method === 'POST') {
       emailTesteOk = resTeste.ok;
       msgEmailTeste = resTeste.mensagem;
     }
+
+    if (f.get('sincronizar_instagram') === '1') {
+      const resSync = await sincronizarFotosInstagramEmpresa(db(), {
+        empresaId: u.empresaId,
+        accessToken: instagramAccessToken,
+        limite: 24,
+      });
+      instagramOk = resSync.ok;
+      msgInstagram = resSync.mensagem;
+    }
+
+    if (f.get('adicionar_foto_instagram') === '1') {
+      const novaImg = str(f, 'instagram_nova_imagem', 400_000);
+      const novaLeg = str(f, 'instagram_nova_legenda', 300);
+      const novoLink = str(f, 'instagram_novo_permalink', 300);
+      if (
+        !novaImg ||
+        !/^(https:\/\/|data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$)/i.test(novaImg)
+      ) {
+        instagramOk = false;
+        msgInstagram = 'Informe uma imagem PNG/JPG/WebP ou URL segura (https://...) para adicionar ao carrossel do Instagram.';
+      } else if (novoLink && !validarUrlExternaSegura(novoLink)) {
+        instagramOk = false;
+        msgInstagram = 'O link da postagem no Instagram deve ser uma URL https:// válida.';
+      } else {
+        await db()
+          .prepare(
+            `INSERT INTO instagram_fotos (empresa_id, imagem_url, legenda, permalink, origem, ativa)
+             VALUES (?, ?, ?, ?, 'MANUAL', 1)`,
+          )
+          .bind(u.empresaId, novaImg, novaLeg || null, novoLink || null)
+          .run();
+        instagramOk = true;
+        msgInstagram = '📸 Foto do Instagram adicionada com sucesso ao carrossel!';
+      }
+    }
+
+    const removerFotoId = Number(f.get('remover_foto_instagram')) || 0;
+    if (removerFotoId > 0) {
+      await db()
+        .prepare('DELETE FROM instagram_fotos WHERE id = ? AND empresa_id = ?')
+        .bind(removerFotoId, u.empresaId)
+        .run();
+      instagramOk = true;
+      msgInstagram = 'Foto removida da galeria do Instagram.';
+    }
   }
 }
+
+const { results: fotosInstagramCad } = await db()
+  .prepare(
+    'SELECT id, imagem_url, legenda, permalink, origem, publicado_em FROM instagram_fotos WHERE empresa_id = ? AND ativa = 1 ORDER BY id DESC LIMIT 30',
+  )
+  .bind(u.empresaId)
+  .all<{
+    id: number;
+    imagem_url: string;
+    legenda: string | null;
+    permalink: string | null;
+    origem: string;
+    publicado_em: string | null;
+  }>();
 
 const urlLoja = `/loja/${emp.codigo}`;
 const nomeExibicao = emp.loja_nome || emp.nome_fantasia || emp.razao_social;
@@ -374,6 +458,7 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
   {erro && <div class="msg err">{erro}</div>}
   {ok && <div class="msg ok">Personalização da loja salva com sucesso!</div>}
   {msgEmailTeste && <div class={`msg ${emailTesteOk ? 'ok' : 'err'}`}>{msgEmailTeste}</div>}
+  {msgInstagram && <div class={`msg ${instagramOk ? 'ok' : 'err'}`}>{msgInstagram}</div>}
 
   <form method="post" id="form-loja">
     <div class="card cfg-card" style="border-left:4px solid #334155">
@@ -916,6 +1001,168 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
       </div>
     </div>
 
+    <div class="card cfg-card" style="border-left:4px solid #d946ef">
+      <div class="cfg-head" role="button" tabindex="0" aria-expanded="false">
+        <h2 style="color:#a21caf">📸 Integração com Instagram (Fotos Aleatórias no Carrossel de Ofertas)</h2>
+        <span class="cfg-toggle-hint"><span class="cfg-toggle-lbl">Clique para abrir</span> <span class="cfg-chevron">▼</span></span>
+      </div>
+      <div class="cfg-body">
+        <p class="muted" style="margin-top:8px;font-size:13px">
+          Conecte a conta do <strong>Instagram</strong> da sua loja (via <strong>Instagram Graph API</strong> ou adicionando fotos manualmente) para exibir fotos da sua conta misturadas <strong>de forma aleatória no mesmo carrossel das ofertas</strong>.
+        </p>
+
+        <div class="grid">
+          <div class="c12">
+            <label
+              class="check"
+              style="font-size:14.5px;font-weight:700;color:#86198f;padding:10px 12px;background:#fdf4ff;border:1.5px solid #f0abfc;border-radius:8px"
+            >
+              <input
+                type="checkbox"
+                name="instagram_carrossel_ativo"
+                value="1"
+                checked={Number(emp.instagram_carrossel_ativo ?? 0) === 1}
+              />
+              Exibir fotos do Instagram misturadas aleatoriamente no Carrossel de Ofertas da Loja
+            </label>
+          </div>
+
+          <div class="c4">
+            <label>@ Perfil do Instagram da Loja</label>
+            <input
+              name="instagram_perfil"
+              value={emp.instagram_perfil ?? ''}
+              placeholder="@minhaloja ou https://instagram.com/minhaloja"
+            />
+            <small class="muted" style="display:block;margin-top:3px">
+              Usado para identificar a conta nos cards e direcionar o cliente ao clicar.
+            </small>
+          </div>
+
+          <div class="c5">
+            <label>Token de Acesso Instagram Graph API (opcional para sincronização automática)</label>
+            <input
+              type="password"
+              name="instagram_access_token"
+              value={emp.instagram_access_token ?? ''}
+              placeholder="IGAA... / EAAG... (token de longa duração Meta Developers)"
+            />
+            <small class="muted" style="display:block;margin-top:3px">
+              Gere em <code>developers.facebook.com → Instagram API</code> com conta Profissional/Criador.
+            </small>
+          </div>
+
+          <div class="c3">
+            <label>Máx. de fotos no carrossel</label>
+            <input
+              type="number"
+              name="instagram_carrossel_limite"
+              min="1"
+              max="20"
+              step="1"
+              value={emp.instagram_carrossel_limite ?? 6}
+            />
+            <small class="muted" style="display:block;margin-top:3px">
+              Sorteadas aleatoriamente a cada acesso.
+            </small>
+          </div>
+
+          <div class="c12 row" style="gap:10px;align-items:center">
+            <button
+              type="submit"
+              name="sincronizar_instagram"
+              value="1"
+              class="sec"
+              style="border-color:#c026d3;color:#a21caf;font-weight:700"
+            >
+              🔄 Salvar e Sincronizar Fotos da Conta Instagram
+            </button>
+            {emp.instagram_ultima_sinc && (
+              <span class="muted" style="font-size:12px">
+                Última sincronização API: <strong>{emp.instagram_ultima_sinc}</strong>
+              </span>
+            )}
+          </div>
+
+          <div class="c12" style="padding:12px 14px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:10px">
+            <div style="font-size:13.5px;font-weight:800;color:#86198f;margin-bottom:8px">
+              ➕ Adicionar Foto do Instagram Manualmente (opcional — ideal para curadoria ou uso imediato sem token)
+            </div>
+            <div class="grid">
+              <div class="c4">
+                <label>Enviar imagem do computador</label>
+                <input type="file" id="inp-file-insta" accept="image/*" />
+              </div>
+              <div class="c4">
+                <label>Ou URL da imagem (<code>https://...</code>)</label>
+                <input name="instagram_nova_imagem" id="inp-insta-img" placeholder="https://..." />
+              </div>
+              <div class="c4">
+                <label>Link da postagem no Instagram (opcional)</label>
+                <input name="instagram_novo_permalink" placeholder="https://www.instagram.com/p/..." />
+              </div>
+              <div class="c9">
+                <label>Legenda / Texto curto da foto (opcional)</label>
+                <input name="instagram_nova_legenda" maxlength="300" placeholder="Ex: Novidades que acabaram de chegar na loja! ✨" />
+              </div>
+              <div class="c3" style="display:flex;align-items:flex-end">
+                <button
+                  type="submit"
+                  name="adicionar_foto_instagram"
+                  value="1"
+                  class="sec"
+                  style="width:100%;border-color:#d946ef;color:#a21caf;font-weight:700"
+                >
+                  + Adicionar Foto
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="c12">
+            <label style="font-weight:700;color:#334155">
+              🖼️ Fotos do Instagram disponíveis para sorteio no carrossel ({fotosInstagramCad.length})
+            </label>
+            {fotosInstagramCad.length === 0 ? (
+              <p class="muted" style="font-size:12.5px;margin:4px 0">
+                Nenhuma foto sincronizada ou adicionada ainda. Informe o Token da API e clique em <strong>Sincronizar</strong> ou adicione fotos manualmente acima.
+              </p>
+            ) : (
+              <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin-top:6px">
+                {fotosInstagramCad.map((ft) => (
+                  <div style="border:1px solid #e2e8f0;border-radius:10px;overflow:hidden;background:#fff;display:flex;flex-direction:column">
+                    <img
+                      src={ft.imagem_url}
+                      alt={ft.legenda || 'Foto Instagram'}
+                      style="width:100%;height:105px;object-fit:cover;display:block;background:#f1f5f9"
+                    />
+                    <div style="padding:7px 8px;display:flex;flex-direction:column;gap:4px;flex:1">
+                      <div style="font-size:11px;color:#334155;line-height:1.25;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical">
+                        {ft.legenda || 'Sem legenda'}
+                      </div>
+                      <div class="row" style="justify-content:space-between;margin-top:auto;gap:4px">
+                        <span class="tag" style="font-size:10px;background:#fdf4ff;color:#a21caf">{ft.origem}</span>
+                        <button
+                          type="submit"
+                          name="remover_foto_instagram"
+                          value={ft.id}
+                          class="sec sm"
+                          style="padding:2px 7px;font-size:11px;color:#dc2626;border-color:#fecaca"
+                          title="Remover foto"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div class="card cfg-card" style="border-left:4px solid #eab308">
       <div class="cfg-head" role="button" tabindex="0" aria-expanded="false">
         <h2>🎨 Cores da Loja</h2>
@@ -1320,6 +1567,36 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
           ctx.drawImage(img, 0, 0, w, h);
           inpTopoImg.value = canvas.toDataURL('image/jpeg', 0.86);
           syncPreview();
+        };
+        img.src = String(reader.result);
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  // Converte foto manual do Instagram selecionada do computador para Data-URL otimizada (até 480x480)
+  const inpFileInsta = document.getElementById('inp-file-insta');
+  const inpInstaImg = document.getElementById('inp-insta-img');
+  if (inpFileInsta && inpInstaImg) {
+    inpFileInsta.addEventListener('change', () => {
+      const file = inpFileInsta.files && inpFileInsta.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const img = new Image();
+        img.onload = () => {
+          const maxDim = 480;
+          let w = img.width;
+          let h = img.height;
+          const ratio = Math.min(maxDim / w, maxDim / h, 1);
+          w = Math.round(w * ratio);
+          h = Math.round(h * ratio);
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, w, h);
+          inpInstaImg.value = canvas.toDataURL('image/jpeg', 0.84);
         };
         img.src = String(reader.result);
       };

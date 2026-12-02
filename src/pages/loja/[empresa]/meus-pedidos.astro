@@ -65,6 +65,7 @@ const { results: pedidos } = await db()
             destinatario_nome, COALESCE(entrega_outro_endereco, 0) AS entrega_outro_endereco,
             entrega_cep, entrega_logradouro, entrega_numero, entrega_complemento,
             entrega_bairro, entrega_cidade, entrega_uf,
+            forma_pagamento, COALESCE(pagar_na_retirada, 0) AS pagar_na_retirada,
             COALESCE(pagamento_status, 'PENDENTE') AS pagamento_status,
             nubank_pix_copia_cola, nubank_link_pagamento,
             infinitepay_link_pagamento,
@@ -90,6 +91,8 @@ const { results: pedidos } = await db()
     entrega_bairro: string | null;
     entrega_cidade: string | null;
     entrega_uf: string | null;
+    forma_pagamento: string | null;
+    pagar_na_retirada: number;
     pagamento_status: string;
     nubank_pix_copia_cola: string | null;
     nubank_link_pagamento: string | null;
@@ -160,7 +163,13 @@ const baseUrl = `/loja/${empCodigo}`;
             {ped.pagamento_status === 'PAGO' ? (
               <span class="tag ok" style="background:#dcfce7;color:#166534">💜 Pago</span>
             ) : ped.status !== 'cancelado' ? (
-              <span class="tag warn">💜 Aguardando Pagamento</span>
+              ped.pagar_na_retirada === 1 || ped.forma_pagamento === 'PAGAR_NA_RETIRADA' ? (
+                <span class="tag warn" style="background:#fef3c7;color:#92400e;font-weight:700">
+                  🏪💵 Pagar na Retirada
+                </span>
+              ) : (
+                <span class="tag warn">💜 Aguardando Pagamento</span>
+              )
             ) : null}
             {ped.frete_modalidade && (
               <span class="muted" style="font-size:12.5px">

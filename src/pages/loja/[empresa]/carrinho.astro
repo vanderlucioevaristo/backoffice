@@ -70,6 +70,7 @@ let resumoPedidoConcluido: {
   destinatarioNome: string | null;
   entregaOutroEndereco: boolean;
   enderecoEntregaResumo: string | null;
+  pagarNaRetirada: boolean;
 } | null = null;
 const agora = nowLocalIso();
 
@@ -246,10 +247,15 @@ if (Astro.request.method === 'POST') {
     }
 
     if (!erro) {
-      const formaPagamento = String(f.get('forma_pagamento') ?? 'PIX_NUBANK');
       const subtotalProdutos = cartItens.reduce((acc, it) => acc + it.quantidade * it.preco_venda, 0);
       const valorTotal = Math.round((subtotalProdutos + valorFrete) * 100) / 100;
       const ehRetiradaFinal = /retirada/i.test(freteModalidade);
+      const momentoPagamento = String(f.get('momento_pagamento') ?? 'FECHAMENTO').toUpperCase();
+      const pagarNaRetirada = ehRetiradaFinal && momentoPagamento === 'RETIRADA' ? 1 : 0;
+      const formaPagamento =
+        pagarNaRetirada === 1
+          ? 'PAGAR_NA_RETIRADA'
+          : String(f.get('forma_pagamento') ?? 'PIX_NUBANK');
       const destSalvar = ehRetiradaFinal ? destinatarioNome || null : destinatarioNome || cliente.nome;
       const outroSalvar = !ehRetiradaFinal && entregaOutroEndereco === 1 ? 1 : 0;
 
@@ -259,8 +265,8 @@ if (Astro.request.method === 'POST') {
              (empresa_id, parceiro_id, valor_total, valor_frete, frete_modalidade, frete_prazo_dias, cep_entrega,
               destinatario_nome, entrega_outro_endereco, entrega_cep, entrega_logradouro, entrega_numero,
               entrega_complemento, entrega_bairro, entrega_cidade, entrega_uf,
-              forma_pagamento, pagamento_status, observacoes, visto_admin)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDENTE', ?, 0) RETURNING id`,
+              forma_pagamento, pagar_na_retirada, pagamento_status, observacoes, visto_admin)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDENTE', ?, 0) RETURNING id`,
         )
         .bind(
           empresa.id,
@@ -280,16 +286,17 @@ if (Astro.request.method === 'POST') {
           outroSalvar ? entregaCidade || null : null,
           outroSalvar ? entregaUf || null : null,
           formaPagamento,
+          pagarNaRetirada,
           obs || null,
         )
         .first<{ id: number }>();
 
       pedidoConcluidoId = ped!.id;
 
-      // Gera automaticamente o Pix Copia e Cola Nubank, Link NuPay e/ou Link de Checkout InfinitePay conforme habilitados na loja
-      const pixHabilitado = empresa.nubank_pix_ativo === 1;
-      const linkHabilitado = empresa.nubank_link_ativo === 1;
-      const infinitepayHabilitado = empresa.infinitepay_ativo === 1;
+      // Gera automaticamente o Pix Copia e Cola, Link NuPay e/ou Checkout InfinitePay somente quando o cliente escolheu pagar no fechamento
+      const pixHabilitado = pagarNaRetirada === 0 && empresa.nubank_pix_ativo === 1;
+      const linkHabilitado = pagarNaRetirada === 0 && empresa.nubank_link_ativo === 1;
+      const infinitepayHabilitado = pagarNaRetirada === 0 && empresa.infinitepay_ativo === 1;
 
       const chavePixAtiva = empresa.nubank_chave_pix || empresa.cnpj || '';
       const pixCopiaCola =
@@ -380,6 +387,7 @@ if (Astro.request.method === 'POST') {
         destinatarioNome: destSalvar,
         entregaOutroEndereco: outroSalvar === 1,
         enderecoEntregaResumo,
+        pagarNaRetirada: pagarNaRetirada === 1,
       };
 
       for (const it of cartItens) {
@@ -573,7 +581,26 @@ const pesoTotalCarrinho = Math.round(itens.reduce((acc, it) => acc + it.quantida
             </div>
           )}
           <div><strong>Valor do Frete:</strong> {formatMoney(resumoPedidoConcluido.valorFrete)}</div>
+          <div>
+            <strong>Momento do Pagamento:</strong>{' '}
+            {resumoPedidoConcluido.pagarNaRetirada ? (
+              <span style="color:#b45309;font-weight:800">🏪💵 Pagar na retirada na loja</span>
+            ) : (
+              <span style="color:#0369a1;font-weight:700">💳 Pagamento no fechamento do pedido</span>
+            )}
+          </div>
           <div><strong>Total Final do Pedido:</strong> <span style="color:var(--pr);font-weight:800">{formatMoney(resumoPedidoConcluido.valorTotal)}</span></div>
+        </div>
+      )}
+
+      {resumoPedidoConcluido && resumoPedidoConcluido.pagarNaRetirada && (
+        <div style="padding:16px 18px;background:#fffbeb;border:2px solid #f59e0b;border-radius:14px;margin:16px 0;color:#78350f">
+          <h3 style="margin:0 0 6px;color:#92400e;font-size:17px">
+            🏪💵 Pagamento na Retirada na Loja — {formatMoney(resumoPedidoConcluido.valorTotal)}
+          </h3>
+          <p style="margin:0;font-size:13.5px;line-height:1.45">
+            Você escolheu <strong>pagar diretamente na loja ao retirar o pedido</strong>. A loja já foi notificada e seu pedido está reservado aguardando a retirada!
+          </p>
         </div>
       )}
 
@@ -1044,60 +1071,117 @@ const pesoTotalCarrinho = Math.round(itens.reduce((acc, it) => acc + it.quantida
         </div>
         )}
 
-        <!-- Seleção de Forma de Pagamento (exibe apenas as opções habilitadas em Minha Loja) -->
-        {(empresa.nubank_pix_ativo === 1 || empresa.nubank_link_ativo === 1 || empresa.infinitepay_ativo === 1) && (
-          <div class="frete-box" style="border-color:#e9d5ff;background:#faf5ff">
-            <h3 style="margin:0 0 6px;font-size:16px;color:#581c87">💳 Forma de Pagamento</h3>
-            <div class="frete-opcoes" style="margin-top:8px">
-              {empresa.infinitepay_ativo === 1 && (
-                <label
-                  class={`frete-card ${empresa.nubank_pix_ativo !== 1 && empresa.nubank_link_ativo !== 1 ? 'ativo' : ''}`}
-                  style="border-color:#6ee7b7;background:#ecfdf5"
-                >
-                  <input
-                    type="radio"
-                    name="forma_pagamento"
-                    value="INFINITEPAY"
-                    checked={empresa.nubank_pix_ativo !== 1 && empresa.nubank_link_ativo !== 1}
-                    style="width:auto"
-                  />
-                  <div>
-                    <div style="font-weight:700;color:#065f46">💚 InfinitePay (Cartão em até 12x ou Pix)</div>
-                    <div class="muted" style="font-size:12px">Checkout integrado InfinitePay com confirmação automática</div>
-                  </div>
-                </label>
-              )}
-              {empresa.nubank_pix_ativo === 1 && (
-                <label class="frete-card ativo" style="border-color:#93c5fd">
-                  <input type="radio" name="forma_pagamento" value="PIX_NUBANK" checked style="width:auto" />
-                  <div>
-                    <div style="font-weight:700;color:#1e3a8a">
-                      💠 Pagamento por PIX ({empresa.pix_instituicao || 'Nubank'} — QR Code + Copia e Cola)
-                    </div>
-                    <div class="muted" style="font-size:12px">
-                      Instituição: <strong>{empresa.pix_instituicao || 'Nubank'}</strong> · Gera na hora o QR Code e código PIX com o valor exato do pedido
-                    </div>
-                  </div>
-                </label>
-              )}
-              {empresa.nubank_link_ativo === 1 && (
-                <label class={`frete-card ${empresa.nubank_pix_ativo !== 1 ? 'ativo' : ''}`} style="border-color:#c084fc">
-                  <input
-                    type="radio"
-                    name="forma_pagamento"
-                    value="LINK_NUBANK"
-                    checked={empresa.nubank_pix_ativo !== 1}
-                    style="width:auto"
-                  />
-                  <div>
-                    <div style="font-weight:700;color:#581c87">💜 Link de Cobrança Nubank / NuPay</div>
-                    <div class="muted" style="font-size:12px">Pague pelo link oficial do Nubank (Cartão, NuPay ou Pix)</div>
-                  </div>
-                </label>
-              )}
-            </div>
+        <!-- Seleção de Momento e Forma de Pagamento (Pagar no fechamento ou na retirada) -->
+        <div class="frete-box" style="border-color:#e9d5ff;background:#faf5ff">
+          <h3 style="margin:0 0 8px;font-size:16px;color:#581c87">💳 Pagamento do Pedido</h3>
+          <div style="font-size:13px;font-weight:700;color:#475569;margin-bottom:6px">
+            Escolha quando deseja efetuar o pagamento:
           </div>
-        )}
+          <div class="frete-opcoes" id="box-momento-pagamento" style="margin-top:0;margin-bottom:12px">
+            <label class="frete-card ativo" id="card-momento-fechamento" style="border-color:#93c5fd">
+              <input
+                type="radio"
+                name="momento_pagamento"
+                id="rad-momento-fechamento"
+                value="FECHAMENTO"
+                checked
+                style="width:auto"
+              />
+              <div>
+                <div style="font-weight:700;color:#1e3a8a">💳 Pagar agora no fechamento</div>
+                <div class="muted" style="font-size:12px">
+                  Realiza o pagamento online ao finalizar o pedido (PIX, Cartão ou Link de cobrança)
+                </div>
+              </div>
+            </label>
+
+            <label
+              class="frete-card"
+              id="card-momento-retirada"
+              style={`border-color:#fcd34d;${/retirada/i.test(fornecedorFreteInicial) ? '' : 'opacity:0.55;cursor:not-allowed'}`}
+            >
+              <input
+                type="radio"
+                name="momento_pagamento"
+                id="rad-momento-retirada"
+                value="RETIRADA"
+                disabled={!/retirada/i.test(fornecedorFreteInicial)}
+                style="width:auto"
+              />
+              <div>
+                <div style="font-weight:700;color:#92400e">🏪💵 Pagar na retirada na loja</div>
+                <div class="muted" id="hint-momento-retirada" style="font-size:12px">
+                  {/retirada/i.test(fornecedorFreteInicial)
+                    ? 'Pague pessoalmente no balcão da loja quando for retirar sua mercadoria'
+                    : 'Disponível somente quando a modalidade de entrega for "Retirada na Loja"'}
+                </div>
+              </div>
+            </label>
+          </div>
+
+          <div
+            id="aviso-pagar-retirada-sel"
+            style="display:none;padding:10px 12px;background:#fffbeb;border:1px solid #fcd34d;border-radius:8px;font-size:13px;color:#92400e;font-weight:600"
+          >
+            ✓ Você escolheu <strong>Pagar na Retirada</strong>. A loja será notificada no pedido para receber o pagamento no momento da retirada.
+          </div>
+
+          {(empresa.nubank_pix_ativo === 1 || empresa.nubank_link_ativo === 1 || empresa.infinitepay_ativo === 1) && (
+            <div id="box-formas-pagamento-online">
+              <div style="font-size:13px;font-weight:700;color:#475569;margin:8px 0 6px">
+                Forma de pagamento no fechamento:
+              </div>
+              <div class="frete-opcoes" style="margin-top:0">
+                {empresa.infinitepay_ativo === 1 && (
+                  <label
+                    class={`frete-card ${empresa.nubank_pix_ativo !== 1 && empresa.nubank_link_ativo !== 1 ? 'ativo' : ''}`}
+                    style="border-color:#6ee7b7;background:#ecfdf5"
+                  >
+                    <input
+                      type="radio"
+                      name="forma_pagamento"
+                      value="INFINITEPAY"
+                      checked={empresa.nubank_pix_ativo !== 1 && empresa.nubank_link_ativo !== 1}
+                      style="width:auto"
+                    />
+                    <div>
+                      <div style="font-weight:700;color:#065f46">💚 InfinitePay (Cartão em até 12x ou Pix)</div>
+                      <div class="muted" style="font-size:12px">Checkout integrado InfinitePay com confirmação automática</div>
+                    </div>
+                  </label>
+                )}
+                {empresa.nubank_pix_ativo === 1 && (
+                  <label class="frete-card ativo" style="border-color:#93c5fd">
+                    <input type="radio" name="forma_pagamento" value="PIX_NUBANK" checked style="width:auto" />
+                    <div>
+                      <div style="font-weight:700;color:#1e3a8a">
+                        💠 Pagamento por PIX ({empresa.pix_instituicao || 'Nubank'} — QR Code + Copia e Cola)
+                      </div>
+                      <div class="muted" style="font-size:12px">
+                        Instituição: <strong>{empresa.pix_instituicao || 'Nubank'}</strong> · Gera na hora o QR Code e código PIX com o valor exato do pedido
+                      </div>
+                    </div>
+                  </label>
+                )}
+                {empresa.nubank_link_ativo === 1 && (
+                  <label class={`frete-card ${empresa.nubank_pix_ativo !== 1 ? 'ativo' : ''}`} style="border-color:#c084fc">
+                    <input
+                      type="radio"
+                      name="forma_pagamento"
+                      value="LINK_NUBANK"
+                      checked={empresa.nubank_pix_ativo !== 1}
+                      style="width:auto"
+                    />
+                    <div>
+                      <div style="font-weight:700;color:#581c87">💜 Link de Cobrança Nubank / NuPay</div>
+                      <div class="muted" style="font-size:12px">Pague pelo link oficial do Nubank (Cartão, NuPay ou Pix)</div>
+                    </div>
+                  </label>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
 
         <div class="frete-box" style="margin-bottom:16px">
           <label
@@ -1267,6 +1351,43 @@ const pesoTotalCarrinho = Math.round(itens.reduce((acc, it) => acc + it.quantida
         return clean.length === 8 ? clean.slice(0, 5) + '-' + clean.slice(5) : clean;
       }
 
+      // Controle da opção "Pagar no fechamento" vs "Pagar na retirada na loja"
+      const radMomFech = document.getElementById('rad-momento-fechamento');
+      const radMomRet = document.getElementById('rad-momento-retirada');
+      const cardMomFech = document.getElementById('card-momento-fechamento');
+      const cardMomRet = document.getElementById('card-momento-retirada');
+      const hintMomRet = document.getElementById('hint-momento-retirada');
+      const boxFormasOnline = document.getElementById('box-formas-pagamento-online');
+      const avisoPagarRet = document.getElementById('aviso-pagar-retirada-sel');
+
+      function atualizarVisualMomentoPagamento() {
+        const ehPagarRet = !!(radMomRet && radMomRet.checked && !radMomRet.disabled);
+        if (cardMomFech) cardMomFech.classList.toggle('ativo', !ehPagarRet);
+        if (cardMomRet) cardMomRet.classList.toggle('ativo', ehPagarRet);
+        if (boxFormasOnline) boxFormasOnline.style.display = ehPagarRet ? 'none' : 'block';
+        if (avisoPagarRet) avisoPagarRet.style.display = ehPagarRet ? 'block' : 'none';
+      }
+
+      function sincronizarOpcaoPagarNaRetirada(ehRetirada) {
+        if (!radMomRet || !cardMomRet) return;
+        radMomRet.disabled = !ehRetirada;
+        cardMomRet.style.opacity = ehRetirada ? '1' : '0.55';
+        cardMomRet.style.cursor = ehRetirada ? 'pointer' : 'not-allowed';
+        if (hintMomRet) {
+          hintMomRet.textContent = ehRetirada
+            ? 'Pague pessoalmente no balcão da loja quando for retirar sua mercadoria'
+            : 'Disponível somente quando a modalidade de entrega for "Retirada na Loja"';
+        }
+        if (!ehRetirada && radMomRet.checked && radMomFech) {
+          radMomFech.checked = true;
+        }
+        atualizarVisualMomentoPagamento();
+      }
+
+      if (radMomFech) radMomFech.addEventListener('change', atualizarVisualMomentoPagamento);
+      if (radMomRet) radMomRet.addEventListener('change', atualizarVisualMomentoPagamento);
+      atualizarVisualMomentoPagamento();
+
       // Referência cruzada para disparar recálculo de frete quando o cliente marca/altera "ENTREGAR EM OUTRO ENDEREÇO"
       let recalcularFreteCepCertoAuto = null;
       let recalcularFreteCorreiosAuto = null;
@@ -1296,6 +1417,7 @@ const pesoTotalCarrinho = Math.round(itens.reduce((acc, it) => acc + it.quantida
 
           const ehRetirada = sel.value === 'RETIRADA' || /retirada/i.test(fornecedorNome);
           if (lblFornecedorFrete) lblFornecedorFrete.textContent = ehRetirada ? 'Retirada na Loja' : fornecedorNome;
+          sincronizarOpcaoPagarNaRetirada(ehRetirada);
           if (lblFrete) {
             lblFrete.textContent = 'R$ ' + formatarMoeda(valFrete);
           }
@@ -1505,6 +1627,7 @@ const pesoTotalCarrinho = Math.round(itens.reduce((acc, it) => acc + it.quantida
           if (lblFornecedorFrete) {
             lblFornecedorFrete.textContent = ehRetirada ? 'Retirada na Loja' : nomeFrete;
           }
+          sincronizarOpcaoPagarNaRetirada(ehRetirada);
           if (lblFrete) {
             lblFrete.textContent = 'R$ ' + formatarMoeda(valFrete);
           }

@@ -4,9 +4,13 @@ import { db, getLojaEmpresa, getSessionClient, CLIENT_SESSION_COOKIE, IDLE_TIMEO
 import {
   calcularFreteCorreios,
   iconeCategoriaLoja,
+  listarFotosInstagramAleatorias,
   listarIdsFavoritosCliente,
+  misturarCarrosselOfertasEInstagram,
+  normalizarPerfilInstagram,
   registrarConsultaCategoria,
   registrarInsercaoCarrinhoProduto,
+  sincronizarFotosInstagramEmpresa,
 } from '../../../lib/empresa-service';
 import { formatMoney, formatQty, formatDateTimeBr, nowLocalIso, onlyDigits, parseNum } from '../../../lib/validate';
 
@@ -275,6 +279,36 @@ const countCart = await db()
   .bind(empresa.id, cliente.id)
   .first<{ n: number }>();
 
+// Integração com Instagram: se ativa, atualiza cache (caso token exista e última sinc > 60 min) e sorteia fotos para misturar aleatoriamente no carrossel de ofertas
+const perfilInsta = normalizarPerfilInstagram(empresa.instagram_perfil || empresa.rodape_instagram);
+let fotosInstagramCarrossel: Awaited<ReturnType<typeof listarFotosInstagramAleatorias>> = [];
+if (empresa.instagram_carrossel_ativo === 1) {
+  if (empresa.instagram_access_token) {
+    const ultSincMs = empresa.instagram_ultima_sinc
+      ? Date.parse(empresa.instagram_ultima_sinc.replace(' ', 'T') + 'Z')
+      : 0;
+    const precisaAtualizar = !ultSincMs || Date.now() - ultSincMs > 60 * 60 * 1000;
+    if (precisaAtualizar) {
+      await sincronizarFotosInstagramEmpresa(db(), {
+        empresaId: empresa.id,
+        accessToken: empresa.instagram_access_token,
+        limite: 20,
+        timeoutMs: 2500,
+      }).catch(() => {});
+    }
+  }
+  fotosInstagramCarrossel = await listarFotosInstagramAleatorias(
+    db(),
+    empresa.id,
+    empresa.instagram_carrossel_limite || 6,
+  );
+}
+
+const itensCarrossel =
+  fotosInstagramCarrossel.length > 0
+    ? misturarCarrosselOfertasEInstagram(ofertas, fotosInstagramCarrossel)
+    : ofertas.map((item) => ({ tipo: 'OFERTA' as const, item }));
+
 const baseUrl = `/loja/${empCodigo}`;
 ---
 <LojaLayout
@@ -308,24 +342,70 @@ const baseUrl = `/loja/${empCodigo}`;
     {(q || cat || somenteFavoritos) && <a class="btn sec" href={baseUrl} style="font-size:13px;padding:5px 10px">Limpar filtros</a>}
   </div>
 
-  {ofertas.length > 0 && (
-    <section class="ofertas-section" aria-label="Carrossel de Ofertas">
+  {itensCarrossel.length > 0 && (
+    <section class="ofertas-section" aria-label="Carrossel de Ofertas e Instagram">
       <div class="ofertas-header">
         <div class="ofertas-title">
-          <span class="ofertas-pill">🔥 Ofertas</span>
-          <span>Destaques selecionados para você</span>
+          {ofertas.length > 0 && <span class="ofertas-pill">🔥 Ofertas</span>}
+          {fotosInstagramCarrossel.length > 0 && (
+            <span class="insta-tag" style="font-size:10px;padding:2px 8px">📸 {perfilInsta.handle}</span>
+          )}
+          <span>
+            {ofertas.length > 0 && fotosInstagramCarrossel.length > 0
+              ? 'Destaques e fotos do nosso Instagram'
+              : ofertas.length > 0
+                ? 'Destaques selecionados para você'
+                : 'Fotos recentes do nosso Instagram'}
+          </span>
           <span class="muted ofertas-hint" style="font-size:12px;font-weight:400">
-            (clique em uma oferta para abrir e adicionar ao carrinho)
+            {ofertas.length > 0
+              ? '(clique em uma oferta para adicionar ao carrinho ou nas fotos para abrir no Instagram)'
+              : '(clique em uma foto para visitar nosso Instagram)'}
           </span>
         </div>
         <div class="ofertas-nav">
-          <button type="button" class="ofertas-btn" id="of-prev" title="Oferta anterior">‹</button>
-          <button type="button" class="ofertas-btn" id="of-next" title="Próxima oferta">›</button>
+          <button type="button" class="ofertas-btn" id="of-prev" title="Anterior">‹</button>
+          <button type="button" class="ofertas-btn" id="of-next" title="Próximo">›</button>
         </div>
       </div>
 
       <div class="ofertas-track" id="ofertas-track">
-        {ofertas.map((of) => {
+        {itensCarrossel.map((slide) => {
+          if (slide.tipo === 'INSTAGRAM') {
+            const ft = slide.item;
+            const linkPost = ft.permalink && /^https:\/\//i.test(ft.permalink) ? ft.permalink : perfilInsta.url;
+            return (
+              <a
+                href={linkPost}
+                target="_blank"
+                rel="noopener"
+                class="oferta-slide insta-slide"
+                title={`Ver publicação de ${perfilInsta.handle} no Instagram`}
+              >
+                <div class="oferta-top-badges">
+                  <span class="insta-tag">📸 Instagram</span>
+                  <span
+                    class="muted"
+                    style="font-size:10px;font-weight:700;color:#86198f;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:86px"
+                  >
+                    {perfilInsta.handle}
+                  </span>
+                </div>
+                <div class="insta-photo-wrap">
+                  <img src={ft.imagem_url} alt={ft.legenda || `Foto ${perfilInsta.handle}`} loading="lazy" />
+                </div>
+                <div class="insta-caption">
+                  {ft.legenda || `Confira nossas novidades no Instagram ${perfilInsta.handle}`}
+                </div>
+                <div class="insta-cta">
+                  <span>Ver no Instagram</span>
+                  <span>↗</span>
+                </div>
+              </a>
+            );
+          }
+
+          const of = slide.item;
           const temDesconto = of.preco_venda > 0 && of.preco_oferta < of.preco_venda;
           const percOff = temDesconto
             ? Math.round(((of.preco_venda - of.preco_oferta) / of.preco_venda) * 100)

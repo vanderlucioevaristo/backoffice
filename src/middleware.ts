@@ -81,6 +81,9 @@ export const onRequest = defineMiddleware(async (ctx, next) => {
   ) {
     return ctx.redirect('/?erro=permissao');
   }
+  if (path.startsWith('/comissoes') && user?.empresaCodigo !== 'vanderltda') {
+    return ctx.redirect('/?erro=permissao');
+  }
   const res = await next();
   try {
     const out = new Response(res.body, res);

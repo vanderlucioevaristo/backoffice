@@ -2,7 +2,7 @@
 import Layout from '../../layouts/Layout.astro';
 import { db } from '../../lib/auth';
 import { registrarEmpresaComUsuario, atualizarCadastroEmpresa } from '../../lib/empresa-service';
-import { formatDoc, str } from '../../lib/validate';
+import { formatDoc, parseNum, str } from '../../lib/validate';
 
 const u = Astro.locals.user!;
 if (u.perfil !== 'admin' || u.empresaCodigo !== 'vanderltda') return Astro.redirect('/?erro=permissao');
@@ -33,6 +33,7 @@ if (Astro.request.method === 'POST') {
     const razao = str(f, 'razao');
     const fantasia = str(f, 'fantasia');
     const cnpj = str(f, 'cnpj', 25);
+    const comissaoPercentual = Math.max(0, Math.min(100, parseNum(f.get('comissao_percentual'), 0)));
     const ativa = empId === u.empresaId ? 1 : f.get('ativa') ? 1 : 0;
 
     const adminNome = str(f, 'nome');
@@ -46,6 +47,7 @@ if (Astro.request.method === 'POST') {
       razao,
       fantasia,
       cnpj,
+      comissaoPercentual,
       ativa,
       adminId: adminId > 0 ? adminId : undefined,
       adminNome,
@@ -65,17 +67,20 @@ if (Astro.request.method === 'POST') {
       razao: str(f, 'razao'),
       fantasia: str(f, 'fantasia'),
       cnpj: str(f, 'cnpj', 25),
+      comissao_percentual: str(f, 'comissao_percentual', 10),
       nome: str(f, 'nome'),
       email: str(f, 'email'),
       login: str(f, 'login', 40).toLowerCase(),
     };
     const senha = String(f.get('senha') ?? '');
+    const comissaoPercentual = Math.max(0, Math.min(100, parseNum(f.get('comissao_percentual'), 0)));
 
     const res = await registrarEmpresaComUsuario(db(), {
       codigo: v.codigo,
       razao: v.razao,
       fantasia: v.fantasia,
       cnpj: v.cnpj,
+      comissaoPercentual,
       nome: v.nome,
       email: v.email,
       login: v.login,
@@ -94,7 +99,9 @@ if (Astro.request.method === 'POST') {
 const editId = Number(Astro.url.searchParams.get('editar')) || 0;
 const editandoEmp = editId
   ? await db()
-      .prepare('SELECT id, codigo, razao_social, nome_fantasia, cnpj, ativa FROM empresas WHERE id = ?')
+      .prepare(
+        'SELECT id, codigo, razao_social, nome_fantasia, cnpj, COALESCE(comissao_percentual, 0) AS comissao_percentual, ativa FROM empresas WHERE id = ?',
+      )
       .bind(editId)
       .first<{
         id: number;
@@ -102,6 +109,7 @@ const editandoEmp = editId
         razao_social: string;
         nome_fantasia: string | null;
         cnpj: string | null;
+        comissao_percentual: number;
         ativa: number;
       }>()
   : null;
@@ -117,7 +125,9 @@ const editandoAdmin = editandoEmp
 
 const { results: empresas } = await db()
   .prepare(
-    `SELECT e.id, e.codigo, e.razao_social, e.nome_fantasia, e.cnpj, e.ativa, e.criado_em,
+    `SELECT e.id, e.codigo, e.razao_social, e.nome_fantasia, e.cnpj,
+            COALESCE(e.comissao_percentual, 0) AS comissao_percentual,
+            e.ativa, e.criado_em,
             GROUP_CONCAT(u.login, ', ') AS usuarios_login,
             COUNT(u.id) AS total_usuarios
        FROM empresas e
@@ -131,6 +141,7 @@ const { results: empresas } = await db()
     razao_social: string;
     nome_fantasia: string | null;
     cnpj: string | null;
+    comissao_percentual: number;
     ativa: number;
     criado_em: string;
     usuarios_login: string | null;
@@ -141,6 +152,7 @@ const { results: empresas } = await db()
   <div class="row">
     <h1>🏢 Cadastro e Gestão de Empresas</h1>
     <span class="spacer"></span>
+    <a class="btn sec" href="/comissoes">💰 Visualizador de Comissões</a>
     <span class="tag ok">Acesso Exclusivo vanderltda</span>
   </div>
 
@@ -198,7 +210,7 @@ const { results: empresas } = await db()
         />
       </div>
 
-      <div class={editandoEmp && editandoEmp.id !== u.empresaId ? 'c9' : 'c12'}>
+      <div class={editandoEmp && editandoEmp.id !== u.empresaId ? 'c6' : 'c9'}>
         <label>Razão Social *</label>
         <input
           name="razao"
@@ -206,6 +218,23 @@ const { results: empresas } = await db()
           value={editandoEmp ? editandoEmp.razao_social : v.razao ?? ''}
           required
           placeholder="Razão Social completa"
+        />
+      </div>
+
+      <div class="c3">
+        <label>💰 Comissão cobrada (%)</label>
+        <input
+          name="comissao_percentual"
+          type="number"
+          step="0.01"
+          min="0"
+          max="100"
+          value={
+            editandoEmp
+              ? Number(editandoEmp.comissao_percentual ?? 0).toFixed(2)
+              : v.comissao_percentual || '0.00'
+          }
+          placeholder="Ex: 5.00"
         />
       </div>
 
@@ -281,6 +310,7 @@ const { results: empresas } = await db()
             <th>Código (`empresa`)</th>
             <th>Razão Social / Nome Fantasia</th>
             <th>CNPJ</th>
+            <th>Comissão (%)</th>
             <th>Usuários</th>
             <th>Loja Virtual</th>
             <th>Status</th>
@@ -304,6 +334,22 @@ const { results: empresas } = await db()
                 )}
               </td>
               <td>{e.cnpj ? formatDoc(e.cnpj) : '—'}</td>
+              <td>
+                <span
+                  class="tag"
+                  style={
+                    Number(e.comissao_percentual) > 0
+                      ? 'background:#dcfce7;color:#166534;font-weight:700'
+                      : 'background:#f1f5f9;color:#64748b'
+                  }
+                >
+                  {Number(e.comissao_percentual || 0).toLocaleString('pt-BR', {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}
+                  %
+                </span>
+              </td>
               <td>
                 <span class="muted" style="font-size:12.5px">{e.usuarios_login || '—'}</span>
               </td>

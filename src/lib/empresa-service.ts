@@ -31,6 +31,7 @@ export interface DadosCadastroEmpresa {
   razao: string;
   fantasia?: string;
   cnpj?: string;
+  comissaoPercentual?: number;
   nome: string;
   email?: string;
   login: string;
@@ -85,9 +86,15 @@ export async function registrarEmpresaComUsuario(
   }
 
   const hash = await hashSenhaPbkdf2(senha);
+  const comissaoPct = Math.max(
+    0,
+    Math.min(100, Math.round((Number(dados.comissaoPercentual) || 0) * 100) / 100),
+  );
   const emp = await database
-    .prepare('INSERT INTO empresas (codigo, razao_social, nome_fantasia, cnpj) VALUES (?,?,?,?) RETURNING id')
-    .bind(codigo, razao, fantasia || null, cnpj || null)
+    .prepare(
+      'INSERT INTO empresas (codigo, razao_social, nome_fantasia, cnpj, comissao_percentual) VALUES (?,?,?,?,?) RETURNING id',
+    )
+    .bind(codigo, razao, fantasia || null, cnpj || null, comissaoPct)
     .first<{ id: number }>();
 
   const usr = await database
@@ -110,6 +117,7 @@ export async function atualizarCadastroEmpresa(
     razao: string;
     fantasia?: string;
     cnpj?: string;
+    comissaoPercentual?: number;
     ativa?: number;
     adminId?: number;
     adminNome?: string;
@@ -188,14 +196,218 @@ export async function atualizarCadastroEmpresa(
     }
   }
 
-  await database
-    .prepare(
-      'UPDATE empresas SET codigo = ?, razao_social = ?, nome_fantasia = ?, cnpj = ?, ativa = ? WHERE id = ?',
-    )
-    .bind(codigo, razao, fantasia || null, cnpj || null, ativa, id)
-    .run();
+  const comissaoPct =
+    dados.comissaoPercentual !== undefined
+      ? Math.max(0, Math.min(100, Math.round((Number(dados.comissaoPercentual) || 0) * 100) / 100))
+      : undefined;
+
+  if (comissaoPct !== undefined) {
+    await database
+      .prepare(
+        'UPDATE empresas SET codigo = ?, razao_social = ?, nome_fantasia = ?, cnpj = ?, comissao_percentual = ?, ativa = ? WHERE id = ?',
+      )
+      .bind(codigo, razao, fantasia || null, cnpj || null, comissaoPct, ativa, id)
+      .run();
+  } else {
+    await database
+      .prepare(
+        'UPDATE empresas SET codigo = ?, razao_social = ?, nome_fantasia = ?, cnpj = ?, ativa = ? WHERE id = ?',
+      )
+      .bind(codigo, razao, fantasia || null, cnpj || null, ativa, id)
+      .run();
+  }
 
   return { ok: true };
+}
+
+export interface ResumoComissaoEmpresa {
+  empresaId: number;
+  codigo: string;
+  razaoSocial: string;
+  nomeFantasia: string | null;
+  cnpj: string | null;
+  ativa: number;
+  comissaoPercentual: number;
+  qtdPedidos: number;
+  totalVendasProdutos: number;
+  totalFrete: number;
+  totalPedidosValor: number;
+  totalComissao: number;
+}
+
+export interface DetalheComissaoPedido {
+  pedidoId: number;
+  criadoEm: string;
+  empresaId: number;
+  empresaCodigo: string;
+  empresaNome: string;
+  clienteNome: string;
+  status: string;
+  pagamentoStatus: string;
+  valorProdutos: number;
+  valorFrete: number;
+  valorTotal: number;
+  comissaoPercentual: number;
+  valorComissao: number;
+}
+
+/**
+ * Gera o relatório resumido (por empresa e geral) e detalhado (pedido a pedido) das comissões
+ * cobradas sobre as vendas de produtos (valor_total - valor_frete) em um determinado período.
+ * Uso exclusivo da empresa administradora vanderltda.
+ */
+export async function obterRelatorioComissoesEmpresas(
+  database: any,
+  filtros: {
+    de?: string;
+    ate?: string;
+    empresaId?: number;
+  } = {},
+) {
+  const de = filtros.de && /^\d{4}-\d{2}-\d{2}$/.test(filtros.de) ? filtros.de : '';
+  const ate = filtros.ate && /^\d{4}-\d{2}-\d{2}$/.test(filtros.ate) ? filtros.ate : '';
+  const empFiltro = Number(filtros.empresaId) || 0;
+
+  const empWhere = empFiltro > 0 ? 'WHERE id = ?' : '';
+  const empBinds = empFiltro > 0 ? [empFiltro] : [];
+  const { results: empresasRows } = await database
+    .prepare(
+      `SELECT id, codigo, razao_social, nome_fantasia, cnpj, ativa,
+              COALESCE(comissao_percentual, 0) AS comissao_percentual
+         FROM empresas
+         ${empWhere}
+        ORDER BY razao_social COLLATE NOCASE ASC`,
+    )
+    .bind(...empBinds)
+    .all<{
+      id: number;
+      codigo: string;
+      razao_social: string;
+      nome_fantasia: string | null;
+      cnpj: string | null;
+      ativa: number;
+      comissao_percentual: number;
+    }>();
+
+  const wherePed = ["lp.status <> 'cancelado'"];
+  const argsPed: unknown[] = [];
+  if (empFiltro > 0) {
+    wherePed.push('lp.empresa_id = ?');
+    argsPed.push(empFiltro);
+  }
+  if (de) {
+    wherePed.push('substr(lp.criado_em, 1, 10) >= ?');
+    argsPed.push(de);
+  }
+  if (ate) {
+    wherePed.push('substr(lp.criado_em, 1, 10) <= ?');
+    argsPed.push(ate);
+  }
+
+  const { results: pedidosRows } = await database
+    .prepare(
+      `SELECT lp.id AS pedido_id, lp.criado_em, lp.empresa_id, lp.valor_total,
+              COALESCE(lp.valor_frete, 0) AS valor_frete,
+              lp.status, COALESCE(lp.pagamento_status, 'PENDENTE') AS pagamento_status,
+              e.codigo AS empresa_codigo,
+              COALESCE(NULLIF(e.nome_fantasia, ''), e.razao_social) AS empresa_nome,
+              COALESCE(e.comissao_percentual, 0) AS comissao_percentual,
+              COALESCE(c.nome, 'Cliente') AS cliente_nome
+         FROM loja_pedidos lp
+         JOIN empresas e ON e.id = lp.empresa_id
+         LEFT JOIN parceiros c ON c.id = lp.parceiro_id AND c.empresa_id = lp.empresa_id
+        WHERE ${wherePed.join(' AND ')}
+        ORDER BY lp.criado_em DESC, lp.id DESC`,
+    )
+    .bind(...argsPed)
+    .all<{
+      pedido_id: number;
+      criado_em: string;
+      empresa_id: number;
+      valor_total: number;
+      valor_frete: number;
+      status: string;
+      pagamento_status: string;
+      empresa_codigo: string;
+      empresa_nome: string;
+      comissao_percentual: number;
+      cliente_nome: string;
+    }>();
+
+  const mapaEmp = new Map<number, ResumoComissaoEmpresa>();
+  for (const e of empresasRows || []) {
+    mapaEmp.set(e.id, {
+      empresaId: e.id,
+      codigo: e.codigo,
+      razaoSocial: e.razao_social,
+      nomeFantasia: e.nome_fantasia,
+      cnpj: e.cnpj,
+      ativa: e.ativa,
+      comissaoPercentual: Number(e.comissao_percentual || 0),
+      qtdPedidos: 0,
+      totalVendasProdutos: 0,
+      totalFrete: 0,
+      totalPedidosValor: 0,
+      totalComissao: 0,
+    });
+  }
+
+  const detalhado: DetalheComissaoPedido[] = [];
+  for (const p of pedidosRows || []) {
+    const valorTotal = Math.round(Number(p.valor_total || 0) * 100) / 100;
+    const valorFrete = Math.round(Number(p.valor_frete || 0) * 100) / 100;
+    const valorProdutos = Math.max(0, Math.round((valorTotal - valorFrete) * 100) / 100);
+    const pct = Math.max(0, Math.min(100, Number(p.comissao_percentual || 0)));
+    const valorComissao = Math.round(valorProdutos * (pct / 100) * 100) / 100;
+
+    detalhado.push({
+      pedidoId: p.pedido_id,
+      criadoEm: p.criado_em,
+      empresaId: p.empresa_id,
+      empresaCodigo: p.empresa_codigo,
+      empresaNome: p.empresa_nome,
+      clienteNome: p.cliente_nome,
+      status: p.status,
+      pagamentoStatus: p.pagamento_status,
+      valorProdutos,
+      valorFrete,
+      valorTotal,
+      comissaoPercentual: pct,
+      valorComissao,
+    });
+
+    const empRec = mapaEmp.get(p.empresa_id);
+    if (empRec) {
+      empRec.qtdPedidos += 1;
+      empRec.totalVendasProdutos = Math.round((empRec.totalVendasProdutos + valorProdutos) * 100) / 100;
+      empRec.totalFrete = Math.round((empRec.totalFrete + valorFrete) * 100) / 100;
+      empRec.totalPedidosValor = Math.round((empRec.totalPedidosValor + valorTotal) * 100) / 100;
+      empRec.totalComissao = Math.round((empRec.totalComissao + valorComissao) * 100) / 100;
+    }
+  }
+
+  const porEmpresa = Array.from(mapaEmp.values()).sort(
+    (a, b) =>
+      b.totalComissao - a.totalComissao ||
+      b.totalVendasProdutos - a.totalVendasProdutos ||
+      a.razaoSocial.localeCompare(b.razaoSocial),
+  );
+
+  const resumoGeral = {
+    totalPedidos: detalhado.length,
+    totalVendasProdutos:
+      Math.round(detalhado.reduce((acc, d) => acc + d.valorProdutos, 0) * 100) / 100,
+    totalFrete: Math.round(detalhado.reduce((acc, d) => acc + d.valorFrete, 0) * 100) / 100,
+    totalPedidosValor: Math.round(detalhado.reduce((acc, d) => acc + d.valorTotal, 0) * 100) / 100,
+    totalComissao: Math.round(detalhado.reduce((acc, d) => acc + d.valorComissao, 0) * 100) / 100,
+    qtdEmpresasComMovimento: porEmpresa.filter((e) => e.qtdPedidos > 0).length,
+  };
+
+  return {
+    resumoGeral,
+    porEmpresa,
+    detalhado,
+  };
 }
 
 export async function obterTempoSessaoSegundosEmpresa(
@@ -2786,6 +2998,177 @@ export async function obterMetricasDashboardLoja(database: any, empresaId: numbe
     origensPaises,
     origensCidadesPaises,
   };
+}
+
+export interface FotoInstagramLoja {
+  id: number;
+  instagram_media_id: string | null;
+  imagem_url: string;
+  legenda: string | null;
+  permalink: string | null;
+  origem: string;
+  publicado_em: string | null;
+}
+
+export function normalizarPerfilInstagram(raw?: string | null): { handle: string; url: string } {
+  const txt = String(raw ?? '').trim();
+  if (!txt) return { handle: '@instagram', url: 'https://instagram.com' };
+  const mUrl = /instagram\.com\/([A-Za-z0-9._]+)/i.exec(txt);
+  const user = (mUrl ? mUrl[1] : txt.replace(/^@+/, '').split(/[/?#\s]/)[0]).trim();
+  if (!user) return { handle: '@instagram', url: 'https://instagram.com' };
+  return {
+    handle: `@${user}`,
+    url: `https://instagram.com/${user}`,
+  };
+}
+
+/**
+ * Sincroniza as fotos recentes de uma conta Instagram Business/Creator utilizando
+ * a Instagram Graph API (graph.instagram.com/me/media) e grava em cache local (instagram_fotos).
+ */
+export async function sincronizarFotosInstagramEmpresa(
+  database: any,
+  params: {
+    empresaId: number;
+    accessToken?: string | null;
+    limite?: number;
+    timeoutMs?: number;
+  },
+): Promise<{ ok: boolean; importadas: number; mensagem: string }> {
+  const token = String(params.accessToken ?? '').trim();
+  if (!token) {
+    return {
+      ok: false,
+      importadas: 0,
+      mensagem: 'Informe o Token de Acesso da API do Instagram (Instagram Graph API) para sincronizar automaticamente.',
+    };
+  }
+
+  const limite = Math.max(1, Math.min(30, Math.round(Number(params.limite) || 20)));
+  const timeoutMs = Math.max(1500, Math.min(10000, Number(params.timeoutMs) || 6000));
+  const url = `https://graph.instagram.com/me/media?fields=id,caption,media_type,media_url,thumbnail_url,permalink,timestamp&limit=${limite}&access_token=${encodeURIComponent(token)}`;
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, {
+      headers: { Accept: 'application/json' },
+      signal: ctrl.signal,
+    });
+    const data: any = await resp.json().catch(() => ({}));
+    if (!resp.ok || !Array.isArray(data?.data)) {
+      const apiErr = data?.error?.message || `HTTP ${resp.status}`;
+      return {
+        ok: false,
+        importadas: 0,
+        mensagem: `Não foi possível sincronizar com o Instagram (${apiErr}). Verifique se o Token de Acesso é válido e possui permissão instagram_basic / instagram_business_basic.`,
+      };
+    }
+
+    let importadas = 0;
+    for (const item of data.data) {
+      const mediaId = String(item?.id ?? '').trim().slice(0, 80);
+      const mediaType = String(item?.media_type ?? '').toUpperCase();
+      const imgUrl = String(
+        mediaType === 'VIDEO' ? item?.thumbnail_url || item?.media_url || '' : item?.media_url || item?.thumbnail_url || '',
+      ).trim();
+      if (!mediaId || !/^https:\/\//i.test(imgUrl)) continue;
+
+      const legenda = String(item?.caption ?? '').trim().slice(0, 300) || null;
+      const permalink =
+        item?.permalink && /^https:\/\//i.test(String(item.permalink))
+          ? String(item.permalink).trim().slice(0, 300)
+          : null;
+      const publicadoEm = item?.timestamp ? String(item.timestamp).slice(0, 19).replace('T', ' ') : null;
+
+      await database
+        .prepare(
+          `INSERT INTO instagram_fotos
+             (empresa_id, instagram_media_id, imagem_url, legenda, permalink, origem, ativa, publicado_em)
+           VALUES (?, ?, ?, ?, ?, 'API', 1, ?)
+           ON CONFLICT (empresa_id, instagram_media_id)
+           DO UPDATE SET
+             imagem_url = excluded.imagem_url,
+             legenda = excluded.legenda,
+             permalink = excluded.permalink,
+             ativa = 1,
+             publicado_em = excluded.publicado_em`,
+        )
+        .bind(params.empresaId, mediaId, imgUrl, legenda, permalink, publicadoEm)
+        .run();
+      importadas += 1;
+    }
+
+    await database
+      .prepare("UPDATE empresas SET instagram_ultima_sinc = datetime('now') WHERE id = ?")
+      .bind(params.empresaId)
+      .run();
+
+    return {
+      ok: true,
+      importadas,
+      mensagem:
+        importadas > 0
+          ? `✅ Sincronização concluída! ${importadas} foto(s) do Instagram foram importadas/atualizadas para o carrossel.`
+          : 'Conexão realizada com sucesso, mas nenhuma foto pública com URL válida foi retornada pela conta do Instagram.',
+    };
+  } catch (e: any) {
+    return {
+      ok: false,
+      importadas: 0,
+      mensagem: `Falha ao conectar à API do Instagram: ${e?.name === 'AbortError' ? 'tempo limite excedido' : 'erro de rede'}.`,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function listarFotosInstagramAleatorias(
+  database: any,
+  empresaId: number,
+  limite = 6,
+): Promise<FotoInstagramLoja[]> {
+  const max = Math.max(1, Math.min(20, Math.round(Number(limite) || 6)));
+  const { results } = await database
+    .prepare(
+      `SELECT id, instagram_media_id, imagem_url, legenda, permalink, origem, publicado_em
+         FROM instagram_fotos
+        WHERE empresa_id = ? AND ativa = 1
+        ORDER BY id DESC
+        LIMIT 60`,
+    )
+    .bind(empresaId)
+    .all<FotoInstagramLoja>();
+
+  const copia = [...(results || [])];
+  for (let i = copia.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copia[i], copia[j]] = [copia[j], copia[i]];
+  }
+  return copia.slice(0, max);
+}
+
+export type ItemCarrosselLoja<TOferta> =
+  | { tipo: 'OFERTA'; item: TOferta }
+  | { tipo: 'INSTAGRAM'; item: FotoInstagramLoja };
+
+/**
+ * Mistura ofertas de produtos e fotos do Instagram de forma aleatória no mesmo carrossel,
+ * garantindo que as fotos apareçam intercaladas com os produtos de destaque.
+ */
+export function misturarCarrosselOfertasEInstagram<TOferta>(
+  ofertas: TOferta[],
+  fotosInstagram: FotoInstagramLoja[],
+): ItemCarrosselLoja<TOferta>[] {
+  const combinado: ItemCarrosselLoja<TOferta>[] = [
+    ...ofertas.map((item) => ({ tipo: 'OFERTA' as const, item })),
+    ...fotosInstagram.map((item) => ({ tipo: 'INSTAGRAM' as const, item })),
+  ];
+  for (let i = combinado.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [combinado[i], combinado[j]] = [combinado[j], combinado[i]];
+  }
+  return combinado;
 }
 
 export function gerarManifestoPwaLoja(empresa: {

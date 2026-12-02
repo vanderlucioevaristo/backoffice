@@ -90,7 +90,7 @@ const statusLabel: Record<string, string> = {
     <div>
       <h1 style="margin-bottom:2px">💰 Visualizador de Comissões por Empresa</h1>
       <span class="muted" style="font-size:13px">
-        Acompanhamento resumido e detalhado das comissões calculadas sobre as vendas de produtos (exceto pedidos cancelados e frete).
+        Acompanhamento resumido e detalhado das comissões calculadas <strong>somente sobre pedidos efetivamente recebidos (pagamento confirmado / PAGO)</strong>, descontado o frete e excluídos os cancelados.
       </span>
     </div>
     <span class="spacer"></span>
@@ -159,9 +159,9 @@ const statusLabel: Record<string, string> = {
       </div>
     </div>
     <div class="card c3" style="border-left:4px solid #7c3aed">
-      <div class="muted" style="font-size:12.5px;font-weight:700">📦 Pedidos Contabilizados</div>
+      <div class="muted" style="font-size:12.5px;font-weight:700">📦 Pedidos Recebidos</div>
       <div class="kpi-com-val" style="color:#6d28d9">{rel.resumoGeral.totalPedidos}</div>
-      <div class="muted" style="font-size:11.5px">Pedidos ativos (não cancelados)</div>
+      <div class="muted" style="font-size:11.5px">Somente pedidos efetivamente pagos (PAGO)</div>
     </div>
     <div class="card c3" style="border-left:4px solid #0284c7">
       <div class="muted" style="font-size:12.5px;font-weight:700">🏢 Empresas com Vendas</div>

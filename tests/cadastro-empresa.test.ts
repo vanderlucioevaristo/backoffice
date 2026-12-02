@@ -1013,27 +1013,35 @@ describe('Cadastro de Empresa com Usuário (Banco Temporário Isolado)', () => {
       .bind(empCom.empresaId!)
       .first<{ id: number }>();
 
-    // Pedido 1 (dentro do período): Total R$ 220,00 com Frete R$ 20,00 -> Base R$ 200,00 * 7.5% = R$ 15,00
+    // Pedido 1 (efetivamente recebido / PAGO dentro do período): Total R$ 220,00 com Frete R$ 20,00 -> Base R$ 200,00 * 7.5% = R$ 15,00
     await ctx.d1
       .prepare(
-        `INSERT INTO loja_pedidos (empresa_id, parceiro_id, valor_total, valor_frete, status, criado_em)
-         VALUES (?, ?, 220.00, 20.00, 'entregue', '2026-12-01 10:00:00')`,
+        `INSERT INTO loja_pedidos (empresa_id, parceiro_id, valor_total, valor_frete, status, pagamento_status, criado_em)
+         VALUES (?, ?, 220.00, 20.00, 'entregue', 'PAGO', '2026-12-01 10:00:00')`,
       )
       .bind(empCom.empresaId!, cliCom!.id)
       .run();
-    // Pedido 2 (cancelado -> não deve entrar na comissão)
+    // Pedido 2 (ainda PENDENTE de recebimento -> NÃO deve entrar na comissão)
     await ctx.d1
       .prepare(
-        `INSERT INTO loja_pedidos (empresa_id, parceiro_id, valor_total, valor_frete, status, criado_em)
-         VALUES (?, ?, 500.00, 0, 'cancelado', '2026-12-01 11:00:00')`,
+        `INSERT INTO loja_pedidos (empresa_id, parceiro_id, valor_total, valor_frete, status, pagamento_status, criado_em)
+         VALUES (?, ?, 300.00, 0, 'entregue', 'PENDENTE', '2026-12-01 10:30:00')`,
       )
       .bind(empCom.empresaId!, cliCom!.id)
       .run();
-    // Pedido 3 (fora do período -> não deve entrar no filtro)
+    // Pedido 3 (cancelado mesmo se marcado -> não deve entrar na comissão)
     await ctx.d1
       .prepare(
-        `INSERT INTO loja_pedidos (empresa_id, parceiro_id, valor_total, valor_frete, status, criado_em)
-         VALUES (?, ?, 100.00, 0, 'entregue', '2026-11-15 09:00:00')`,
+        `INSERT INTO loja_pedidos (empresa_id, parceiro_id, valor_total, valor_frete, status, pagamento_status, criado_em)
+         VALUES (?, ?, 500.00, 0, 'cancelado', 'PAGO', '2026-12-01 11:00:00')`,
+      )
+      .bind(empCom.empresaId!, cliCom!.id)
+      .run();
+    // Pedido 4 (pago, mas fora do período -> não deve entrar no filtro)
+    await ctx.d1
+      .prepare(
+        `INSERT INTO loja_pedidos (empresa_id, parceiro_id, valor_total, valor_frete, status, pagamento_status, criado_em)
+         VALUES (?, ?, 100.00, 0, 'entregue', 'PAGO', '2026-11-15 09:00:00')`,
       )
       .bind(empCom.empresaId!, cliCom!.id)
       .run();

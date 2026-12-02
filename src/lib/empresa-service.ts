@@ -253,7 +253,8 @@ export interface DetalheComissaoPedido {
 
 /**
  * Gera o relatório resumido (por empresa e geral) e detalhado (pedido a pedido) das comissões
- * cobradas sobre as vendas de produtos (valor_total - valor_frete) em um determinado período.
+ * cobradas exclusivamente sobre pedidos efetivamente recebidos (pagamento_status = 'PAGO',
+ * não cancelados), usando como base o valor de produtos (valor_total - valor_frete) no período.
  * Uso exclusivo da empresa administradora vanderltda.
  */
 export async function obterRelatorioComissoesEmpresas(
@@ -289,7 +290,10 @@ export async function obterRelatorioComissoesEmpresas(
       comissao_percentual: number;
     }>();
 
-  const wherePed = ["lp.status <> 'cancelado'"];
+  const wherePed = [
+    "lp.status <> 'cancelado'",
+    "UPPER(COALESCE(lp.pagamento_status, 'PENDENTE')) = 'PAGO'",
+  ];
   const argsPed: unknown[] = [];
   if (empFiltro > 0) {
     wherePed.push('lp.empresa_id = ?');

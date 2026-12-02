@@ -47,6 +47,18 @@ import {
   IDLE_TIMEOUT_SEC,
   IDLE_TIMEOUT_MS,
 } from '../src/lib/empresa-service.ts';
+import {
+  COD_IBGE_BELO_HORIZONTE,
+  gerarXmlAbrasfBhiss,
+  gerarXmlLoteRpsBhiss,
+  decodificarRetornoSoapBhiss,
+  emitirNfseBeloHorizonte,
+  transmitirArquivoXmlNfse,
+  transmitirLotePedidosNfse,
+  consultarStatusNfseBeloHorizonte,
+  cancelarNfseBeloHorizonte,
+} from '../src/lib/nfse-bh.ts';
+import { assinarXmlAbrasfBhiss } from '../src/lib/nfse-xml-sign.ts';
 
 /**
  * Cria um adaptador compatível com D1Database sobre um arquivo SQLite temporário vazio
@@ -1059,5 +1071,249 @@ describe('Cadastro de Empresa com Usuário (Banco Temporário Isolado)', () => {
     assert.equal(relCom.porEmpresa[0].totalComissao, 15);
     assert.equal(relCom.detalhado.length, 1);
     assert.equal(relCom.detalhado[0].valorComissao, 15);
+
+    // Verifica emissão de NFS-e Belo Horizonte (BHISS Digital / ABRASF 1.00) usando os dados do pedido e fase emissao_nota
+    await ctx.d1
+      .prepare(
+        `UPDATE empresas
+            SET cnpj = '65491970000182',
+                nfse_bh_ativo = 1,
+                nfse_bh_inscricao_municipal = '01234560015',
+                nfse_bh_item_lista_servico = '14.01',
+                nfse_bh_codigo_tributacao = '140100188',
+                nfse_bh_aliquota_iss = 2.0,
+                nfse_bh_modo_envio = 'HOMOLOGACAO_SIMULADA',
+                nfse_bh_proximo_rps = 10
+          WHERE id = ?`,
+      )
+      .bind(empCom.empresaId!)
+      .run();
+
+    const prodNf = await ctx.d1
+      .prepare(
+        `INSERT INTO produtos (empresa_id, codigo, nome, preco_venda, estoque_atual, ativo)
+         VALUES (?, 'SRV-01', 'Manutenção Técnica Especializada', 250.00, 10, 1) RETURNING id`,
+      )
+      .bind(empCom.empresaId!)
+      .first<{ id: number }>();
+
+    const pedNf = await ctx.d1
+      .prepare(
+        `INSERT INTO loja_pedidos (empresa_id, parceiro_id, valor_total, valor_frete, status, pagamento_status)
+         VALUES (?, ?, 250.00, 0, 'separacao', 'PAGO') RETURNING id`,
+      )
+      .bind(empCom.empresaId!, cliCom!.id)
+      .first<{ id: number }>();
+
+    await ctx.d1
+      .prepare(
+        `INSERT INTO loja_pedidos_itens (empresa_id, pedido_id, produto_id, quantidade, preco_unitario, subtotal)
+         VALUES (?, ?, ?, 1, 250.00, 250.00)`,
+      )
+      .bind(empCom.empresaId!, pedNf!.id, prodNf!.id)
+      .run();
+
+    const xmlDireto = gerarXmlAbrasfBhiss({
+      rpsNumero: 10,
+      rpsSerie: 'RPS',
+      naturezaOperacao: 1,
+      optanteSimplesNacional: 1,
+      valorServicos: 250,
+      aliquotaIssPercentual: 2.0,
+      itemListaServico: '14.01',
+      codigoTributacaoMunicipio: '140100188',
+      discriminacao: 'Manutenção Técnica Especializada',
+      prestadorCnpj: '65491970000182',
+      prestadorInscricaoMunicipal: '01234560015',
+      tomadorDocumento: '52998224725',
+      tomadorRazaoSocial: 'Cliente Comissao',
+    });
+    assert.ok(xmlDireto.includes(`<CodigoMunicipio>${COD_IBGE_BELO_HORIZONTE}</CodigoMunicipio>`));
+    assert.ok(xmlDireto.includes('<ValorServicos>250.00</ValorServicos>'));
+    assert.ok(xmlDireto.includes('<InscricaoMunicipal>01234560015</InscricaoMunicipal>'));
+
+    const resNfse = await emitirNfseBeloHorizonte(ctx.d1, {
+      empresaId: empCom.empresaId!,
+      pedidoId: pedNf!.id,
+    });
+    assert.equal(resNfse.ok, true);
+    assert.equal(resNfse.status, 'AUTORIZADA');
+    assert.equal(resNfse.rpsNumero, 10);
+    assert.ok(resNfse.nfseNumero && resNfse.nfseNumero.length >= 10);
+    assert.ok(resNfse.xmlEnvio.includes('Manutenção Técnica Especializada'));
+
+    const pedAtualizado = await ctx.d1
+      .prepare('SELECT status, nfse_status, nfse_numero, nfse_rps_numero FROM loja_pedidos WHERE id = ?')
+      .bind(pedNf!.id)
+      .first<any>();
+    assert.equal(pedAtualizado.status, 'emissao_nota');
+    assert.equal(pedAtualizado.nfse_status, 'AUTORIZADA');
+    assert.equal(pedAtualizado.nfse_rps_numero, 10);
+
+    const empProxRps = await ctx.d1
+      .prepare('SELECT nfse_bh_proximo_rps FROM empresas WHERE id = ?')
+      .bind(empCom.empresaId!)
+      .first<number>('nfse_bh_proximo_rps');
+    assert.equal(empProxRps, 11);
+  });
+
+  test('assinatura XMLDSig RSA-SHA1 e transmissão de arquivos XML e lotes RPS NFS-e Belo Horizonte', async () => {
+    const cad = await registrarEmpresaComUsuario(ctx.d1, {
+      codigo: 'emp-nfse-tx',
+      razao: 'SERVICOS BELO HORIZONTE LTDA',
+      nome: 'Fiscal BH',
+      login: 'fiscalbh',
+      senha: 'SenhaForte123!',
+    });
+    assert.equal(cad.ok, true);
+    const empId = cad.empresaId!;
+
+    // Gera par de chaves RSA-2048 real via Node crypto para testar XMLDSig de ponta a ponta
+    const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const privatePem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    const fakeCertBody = Buffer.from('CERTIFICADO-TESTE-X509-ICP-BRASIL-BHISS').toString('base64');
+    const certPem = `-----BEGIN CERTIFICATE-----\n${fakeCertBody}\n-----END CERTIFICATE-----`;
+
+    await ctx.d1
+      .prepare(
+        `UPDATE empresas
+            SET cnpj = '65491970000182',
+                nfse_bh_ativo = 1,
+                nfse_bh_inscricao_municipal = '01234560015',
+                nfse_bh_modo_envio = 'HOMOLOGACAO_SIMULADA',
+                nfse_bh_proximo_rps = 50,
+                nfse_bh_cert_pem = ?,
+                nfse_bh_chave_pem = ?
+          WHERE id = ?`,
+      )
+      .bind(certPem, privatePem, empId)
+      .run();
+
+    // 1. Assina XML ABRASF 1.00 e verifica criptograficamente as assinaturas <InfRps> e <LoteRps>
+    const xmlBase = gerarXmlAbrasfBhiss({
+      rpsNumero: 50,
+      rpsSerie: 'RPS',
+      naturezaOperacao: 1,
+      optanteSimplesNacional: 1,
+      valorServicos: 320.5,
+      aliquotaIssPercentual: 2.0,
+      itemListaServico: '14.01',
+      codigoTributacaoMunicipio: '140100188',
+      discriminacao: 'Consultoria Técnica em TI',
+      prestadorCnpj: '65491970000182',
+      prestadorInscricaoMunicipal: '01234560015',
+      tomadorDocumento: '52998224725',
+      tomadorRazaoSocial: 'Cliente Teste BH',
+    });
+
+    const ass = await assinarXmlAbrasfBhiss(xmlBase, privatePem, certPem);
+    assert.equal(ass.assinaturasAplicadas, 2); // InfRps + LoteRps
+    assert.equal(ass.jaEstavaAssinado, false);
+    assert.ok(ass.xmlAssinado.includes('URI="#rps50"'));
+    assert.ok(ass.xmlAssinado.includes('URI="#lote50"'));
+
+    // Verifica criptograficamente a assinatura RSA-SHA1 do SignedInfo usando a chave pública real
+    const sigMatch = /<SignedInfo>([\s\S]*?)<\/SignedInfo><SignatureValue>([^<]+)<\/SignatureValue>/.exec(
+      ass.xmlAssinado,
+    );
+    assert.ok(sigMatch);
+    const signedInfoCanon = `<SignedInfo xmlns="http://www.w3.org/2000/09/xmldsig#">${sigMatch[1]}</SignedInfo>`;
+    const sigOk = crypto.verify(
+      'RSA-SHA1',
+      Buffer.from(signedInfoCanon, 'utf8'),
+      publicKey,
+      Buffer.from(sigMatch[2], 'base64'),
+    );
+    assert.equal(sigOk, true);
+
+    // 2. Testa transmissão de Lote RPS a partir de múltiplos pedidos
+    const cli = await ctx.d1
+      .prepare("INSERT INTO parceiros (empresa_id, tipo_pessoa, eh_cliente, nome, documento, ativo) VALUES (?, 'F', 1, 'Tomador BH', '52998224725', 1) RETURNING id")
+      .bind(empId)
+      .first<{ id: number }>();
+    const prod = await ctx.d1
+      .prepare("INSERT INTO produtos (empresa_id, codigo, nome, preco_venda, estoque_atual, ativo) VALUES (?, 'S-BH', 'Serviço Mensal', 150, 10, 1) RETURNING id")
+      .bind(empId)
+      .first<{ id: number }>();
+    const p1 = await ctx.d1
+      .prepare("INSERT INTO loja_pedidos (empresa_id, parceiro_id, valor_total, valor_frete, status, pagamento_status) VALUES (?, ?, 150, 0, 'novo', 'PAGO') RETURNING id")
+      .bind(empId, cli!.id)
+      .first<{ id: number }>();
+    const p2 = await ctx.d1
+      .prepare("INSERT INTO loja_pedidos (empresa_id, parceiro_id, valor_total, valor_frete, status, pagamento_status) VALUES (?, ?, 300, 0, 'separacao', 'PAGO') RETURNING id")
+      .bind(empId, cli!.id)
+      .first<{ id: number }>();
+    await ctx.d1
+      .prepare('INSERT INTO loja_pedidos_itens (empresa_id, pedido_id, produto_id, quantidade, preco_unitario, subtotal) VALUES (?, ?, ?, 1, 150, 150)')
+      .bind(empId, p1!.id, prod!.id)
+      .run();
+    await ctx.d1
+      .prepare('INSERT INTO loja_pedidos_itens (empresa_id, pedido_id, produto_id, quantidade, preco_unitario, subtotal) VALUES (?, ?, ?, 2, 150, 300)')
+      .bind(empId, p2!.id, prod!.id)
+      .run();
+
+    const txLote = await transmitirLotePedidosNfse(ctx.d1, {
+      empresaId: empId,
+      pedidoIds: [p1!.id, p2!.id],
+    });
+    assert.equal(txLote.ok, true);
+    assert.equal(txLote.qtdRps, 2);
+    assert.equal(txLote.assinado, true);
+    assert.ok(txLote.xmlEnvio.includes('<EnviarLoteRpsEnvio'));
+    assert.ok(txLote.xmlEnvio.includes('<QuantidadeRps>2</QuantidadeRps>'));
+    assert.ok(txLote.protocolo);
+
+    // Próximo RPS deve ter avançado de 50 para 52
+    const proxRps = await ctx.d1
+      .prepare('SELECT nfse_bh_proximo_rps FROM empresas WHERE id = ?')
+      .bind(empId)
+      .first<number>('nfse_bh_proximo_rps');
+    assert.equal(proxRps, 52);
+
+    // Pedidos do lote avançaram para a fase emissao_nota
+    const p1Pos = await ctx.d1
+      .prepare('SELECT status, nfse_rps_numero, nfse_protocolo FROM loja_pedidos WHERE id = ?')
+      .bind(p1!.id)
+      .first<any>();
+    assert.equal(p1Pos.status, 'emissao_nota');
+    assert.equal(p1Pos.nfse_rps_numero, 50);
+
+    // 3. Testa transmissão de arquivo XML avulso + consulta de status + cancelamento
+    const txArq = await transmitirArquivoXmlNfse(ctx.d1, {
+      empresaId: empId,
+      xmlConteudo: xmlBase,
+      nomeArquivo: 'meu-rps-50.xml',
+      pedidoId: p1!.id,
+    });
+    assert.equal(txArq.ok, true);
+    assert.equal(txArq.operacao, 'GerarNfse');
+    assert.equal(txArq.assinado, true);
+    assert.ok(txArq.nfseNumero);
+
+    const cons = await consultarStatusNfseBeloHorizonte(ctx.d1, {
+      empresaId: empId,
+      pedidoId: p1!.id,
+    });
+    assert.equal(cons.ok, true);
+    assert.equal(cons.status, 'AUTORIZADA');
+
+    const canc = await cancelarNfseBeloHorizonte(ctx.d1, {
+      empresaId: empId,
+      pedidoId: p1!.id,
+      justificativa: 'Teste de cancelamento',
+      codigoCancelamento: '2',
+    });
+    assert.equal(canc.ok, true);
+    const p1Canc = await ctx.d1
+      .prepare('SELECT nfse_status FROM loja_pedidos WHERE id = ?')
+      .bind(p1!.id)
+      .first<string>('nfse_status');
+    assert.equal(p1Canc, 'CANCELADA');
+
+    // 4. Decodificador de retorno SOAP BHISS Digital (outputXML escapado)
+    const soapExemplo = `<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Body><GerarNfseResponse><outputXML>&lt;GerarNfseResposta&gt;&lt;ListaNfse&gt;&lt;CompNfse&gt;&lt;Nfse&gt;&lt;InfNfse&gt;&lt;Numero&gt;202600000000777&lt;/Numero&gt;&lt;CodigoVerificacao&gt;ABCD1234&lt;/CodigoVerificacao&gt;&lt;/InfNfse&gt;&lt;/Nfse&gt;&lt;/CompNfse&gt;&lt;/ListaNfse&gt;&lt;/GerarNfseResposta&gt;</outputXML></GerarNfseResponse></S:Body></S:Envelope>`;
+    const dec = decodificarRetornoSoapBhiss(soapExemplo);
+    assert.equal(dec.nfseNumero, '202600000000777');
+    assert.equal(dec.codigoVerificacao, 'ABCD1234');
   });
 });

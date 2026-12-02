@@ -45,7 +45,7 @@ if (clienteId > 0) {
   where.push('p.parceiro_id = ?');
   args.push(clienteId);
 }
-if (['novo', 'separacao', 'entregue', 'cancelado'].includes(status)) {
+if (['novo', 'separacao', 'emissao_nota', 'entregue', 'cancelado'].includes(status)) {
   where.push('p.status = ?');
   args.push(status);
 }
@@ -82,6 +82,7 @@ const { results } = await db()
             p.frete_modalidade, p.forma_pagamento,
             COALESCE(p.pagamento_status, 'PENDENTE') AS pagamento_status,
             COALESCE(p.pagar_na_retirada, 0) AS pagar_na_retirada,
+            p.nfse_status, p.nfse_numero,
             COALESCE(p.visto_admin, 1) AS visto_admin,
             c.id AS cliente_id, c.nome AS cliente_nome, c.documento AS cliente_doc,
             COALESCE(c.celular, c.telefone) AS cliente_fone,
@@ -106,6 +107,7 @@ const ok = sp.get('ok');
 const statusLabel: Record<string, { txt: string; cls: string }> = {
   novo: { txt: 'Novo / Aguardando', cls: 'tag' },
   separacao: { txt: 'Em separação', cls: 'tag f' },
+  emissao_nota: { txt: '🧾 Emissão de Nota', cls: 'tag' },
   entregue: { txt: 'Faturado / Entregue', cls: 'tag' },
   cancelado: { txt: 'Cancelado', cls: 'tag off' },
 };
@@ -153,6 +155,7 @@ const statusLabel: Record<string, { txt: string; cls: string }> = {
       <option value="">Todas as situações</option>
       <option value="novo" selected={status === 'novo'}>Novo / Aguardando</option>
       <option value="separacao" selected={status === 'separacao'}>Em separação</option>
+      <option value="emissao_nota" selected={status === 'emissao_nota'}>🧾 Emissão de Nota Fiscal</option>
       <option value="entregue" selected={status === 'entregue'}>Faturado / Entregue</option>
       <option value="cancelado" selected={status === 'cancelado'}>Cancelado</option>
     </select>
@@ -234,9 +237,25 @@ const statusLabel: Record<string, { txt: string; cls: string }> = {
               <td>{r.qtd_itens}</td>
               <td><strong>{formatMoney(r.valor_total)}</strong></td>
               <td>
-                <span class={st.cls} style={r.status === 'entregue' ? 'background:#dcfce7;color:#166534' : ''}>
+                <span
+                  class={st.cls}
+                  style={
+                    r.status === 'entregue'
+                      ? 'background:#dcfce7;color:#166534'
+                      : r.status === 'emissao_nota'
+                        ? 'background:#ede9fe;color:#6d28d9;font-weight:700'
+                        : ''
+                  }
+                >
                   {st.txt}
                 </span>
+                {r.nfse_numero && (
+                  <div style="margin-top:3px">
+                    <span class="tag" style="background:#f0fdfa;color:#0f766e;font-size:11px;font-weight:700">
+                      🏛️ NFS-e #{r.nfse_numero}
+                    </span>
+                  </div>
+                )}
               </td>
               <td><a href={`/pedidos/${r.id}`}>Abrir →</a></td>
             </tr>

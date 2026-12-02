@@ -3,7 +3,14 @@ import Layout from '../../layouts/Layout.astro';
 import { db } from '../../lib/auth';
 import { enviarEmailStatusPedido, STATUS_PEDIDO_INFO } from '../../lib/email';
 import { gerarPayloadPixNubank, criarCheckoutNuPay, criarCheckoutInfinitePay } from '../../lib/empresa-service';
-import { formatDoc, formatMoney, formatQty, str } from '../../lib/validate';
+import {
+  emitirNfseBeloHorizonte,
+  consultarStatusNfseBeloHorizonte,
+  cancelarNfseBeloHorizonte,
+  ENDPOINTS_PBH_BHISS,
+  montarDiscriminacaoPedidoNfse,
+} from '../../lib/nfse-bh';
+import { formatDoc, formatMoney, formatQty, parseNum, str } from '../../lib/validate';
 
 const u = Astro.locals.user!;
 const id = Number(Astro.params.id);
@@ -142,9 +149,97 @@ if (Astro.request.method === 'POST') {
     return Astro.redirect(`/pedidos/${id}?ok=nubank`);
   }
 
+  if (acao === 'emitir_nfse_bh') {
+    const discriminacaoCustom = str(f, 'nfse_discriminacao', 1900);
+    const itemListaCustom = str(f, 'nfse_item_lista', 15);
+    const codTribCustom = str(f, 'nfse_codigo_tributacao', 20);
+    const aliqCustom = parseNum(f.get('nfse_aliquota_iss'), -1);
+    const valServCustom = parseNum(f.get('nfse_valor_servicos'), 0);
+
+    try {
+      const resNfse = await emitirNfseBeloHorizonte(db(), {
+        empresaId: u.empresaId,
+        pedidoId: id,
+        discriminacaoCustom: discriminacaoCustom || undefined,
+        itemListaServicoCustom: itemListaCustom || undefined,
+        codigoTributacaoCustom: codTribCustom || undefined,
+        aliquotaIssCustom: aliqCustom >= 0 ? aliqCustom : undefined,
+        valorServicosCustom: valServCustom > 0 ? valServCustom : undefined,
+        atualizarStatusPedido: true,
+      });
+      if (resNfse.ok) {
+        return Astro.redirect(`/pedidos/${id}?ok=nfse`);
+      }
+      erro = resNfse.mensagem || 'Não foi possível emitir a NFS-e de Belo Horizonte.';
+    } catch (e: any) {
+      erro = e?.message || 'Erro ao emitir NFS-e de Belo Horizonte.';
+    }
+  }
+
+  if (acao === 'registrar_nfse_manual') {
+    const numManual = str(f, 'nfse_numero_manual', 40);
+    const codVerManual = str(f, 'nfse_cod_verificacao_manual', 40);
+    const linkManual = str(f, 'nfse_link_manual', 300) || ENDPOINTS_PBH_BHISS.PORTAL_CONSULTA;
+    if (!numManual) {
+      erro = 'Informe o número oficial da NFS-e emitida no portal BHISS.';
+    } else {
+      await db()
+        .prepare(
+          `UPDATE loja_pedidos
+              SET nfse_status = 'AUTORIZADA',
+                  nfse_numero = ?,
+                  nfse_codigo_verificacao = COALESCE(NULLIF(?, ''), nfse_codigo_verificacao),
+                  nfse_link = ?,
+                  nfse_mensagem = 'NFS-e nº ' || ? || ' registrada manualmente a partir do portal BHISS Digital (PBH).',
+                  nfse_emitida_em = COALESCE(nfse_emitida_em, datetime('now')),
+                  status = CASE WHEN status IN ('novo', 'separacao') THEN 'emissao_nota' ELSE status END,
+                  atualizado_em = datetime('now')
+            WHERE id = ? AND empresa_id = ?`,
+        )
+        .bind(numManual, codVerManual, linkManual, numManual, id, u.empresaId)
+        .run();
+      return Astro.redirect(`/pedidos/${id}?ok=nfse`);
+    }
+  }
+
+  if (acao === 'consultar_nfse_bh') {
+    try {
+      const resCons = await consultarStatusNfseBeloHorizonte(db(), {
+        empresaId: u.empresaId,
+        pedidoId: id,
+      });
+      if (resCons.ok) {
+        return Astro.redirect(`/pedidos/${id}?ok=nfse`);
+      }
+      erro = resCons.mensagem || 'Não foi possível consultar o status da NFS-e na PBH.';
+    } catch (e: any) {
+      erro = e?.message || 'Erro ao consultar status da NFS-e na PBH.';
+    }
+  }
+
+  if (acao === 'cancelar_nfse_bh') {
+    const justif = str(f, 'nfse_justificativa_cancelamento', 240);
+    const codCancRaw = String(f.get('nfse_codigo_cancelamento') || '2');
+    const codCanc = (['1', '2', '4'].includes(codCancRaw) ? codCancRaw : '2') as '1' | '2' | '4';
+    try {
+      const resCanc = await cancelarNfseBeloHorizonte(db(), {
+        empresaId: u.empresaId,
+        pedidoId: id,
+        justificativa: justif || undefined,
+        codigoCancelamento: codCanc,
+      });
+      if (resCanc.ok) {
+        return Astro.redirect(`/pedidos/${id}?ok=nfse`);
+      }
+      erro = resCanc.mensagem || 'Não foi possível cancelar a NFS-e na PBH.';
+    } catch (e: any) {
+      erro = e?.message || 'Erro ao cancelar NFS-e na PBH.';
+    }
+  }
+
   const novoStatus = String(f.get('status') ?? '');
 
-  if (['novo', 'separacao', 'entregue', 'cancelado'].includes(novoStatus) && novoStatus !== pedido.status) {
+  if (['novo', 'separacao', 'emissao_nota', 'entregue', 'cancelado'].includes(novoStatus) && novoStatus !== pedido.status) {
     // Se estava ativo e foi cancelado -> devolve as quantidades ao estoque
     if (pedido.status !== 'cancelado' && novoStatus === 'cancelado') {
       for (const it of itens) {
@@ -268,13 +363,26 @@ if (Astro.request.method === 'POST') {
 const cfgPag = await db()
   .prepare(
     `SELECT COALESCE(NULLIF(pix_instituicao, ''), 'Nubank') AS pix_instituicao,
-            COALESCE(nubank_link_ativo, 1) AS nubank_link_ativo
+            COALESCE(nubank_link_ativo, 1) AS nubank_link_ativo,
+            COALESCE(nfse_bh_ativo, 0) AS nfse_bh_ativo,
+            COALESCE(NULLIF(nfse_bh_ambiente, ''), 'HOMOLOGACAO') AS nfse_bh_ambiente,
+            COALESCE(NULLIF(nfse_bh_modo_envio, ''), 'HOMOLOGACAO_SIMULADA') AS nfse_bh_modo_envio,
+            nfse_bh_inscricao_municipal,
+            COALESCE(NULLIF(nfse_bh_item_lista_servico, ''), '14.01') AS nfse_bh_item_lista_servico,
+            COALESCE(NULLIF(nfse_bh_codigo_tributacao, ''), '140100188') AS nfse_bh_codigo_tributacao,
+            COALESCE(nfse_bh_aliquota_iss, 2.0) AS nfse_bh_aliquota_iss,
+            COALESCE(NULLIF(nfse_bh_serie_rps, ''), 'RPS') AS nfse_bh_serie_rps,
+            COALESCE(nfse_bh_proximo_rps, 1) AS nfse_bh_proximo_rps
        FROM empresas WHERE id = ?`,
   )
   .bind(u.empresaId)
-  .first<{ pix_instituicao: string; nubank_link_ativo: number }>();
+  .first<any>();
 const pixInstituicao = cfgPag?.pix_instituicao || 'Nubank';
 const nubankLinkAtivo = (cfgPag?.nubank_link_ativo ?? 1) === 1;
+const discriminacaoPadraoNfse = montarDiscriminacaoPedidoNfse(pedido.id, itens, pedido.observacoes);
+const valorBaseNfse =
+  Math.max(0.01, Math.round((Number(pedido.valor_total || 0) - Number(pedido.valor_frete || 0)) * 100) / 100) ||
+  Number(pedido.valor_total || 0);
 
 const { results: emailsEnviados } = await db()
   .prepare(
@@ -324,6 +432,12 @@ const vaiPagarNaRetirada =
   {ok === 'nubank' && (
     <div class="msg ok">
       💠 Dados de Pagamento por PIX ({pixInstituicao}) e Links de Cobrança atualizados com sucesso! O cliente já pode visualizar em "Meus Pedidos".
+    </div>
+  )}
+  {ok === 'nfse' && (
+    <div class="msg ok">
+      🏛️ NFS-e (Prefeitura de Belo Horizonte — BHISS Digital) atualizada/emitida com sucesso!
+      {pedido.nfse_numero && <strong> Nº {pedido.nfse_numero}</strong>}
     </div>
   )}
   {ok === 'status' && emailFlag === 'enviado' && (
@@ -435,15 +549,226 @@ const vaiPagarNaRetirada =
         <p style="margin:0 0 10px">
           <label>Alterar situação</label>
           <select name="status">
-            <option value="novo" selected={pedido.status === 'novo'}>Novo / Aguardando</option>
-            <option value="separacao" selected={pedido.status === 'separacao'}>Em separação</option>
-            <option value="entregue" selected={pedido.status === 'entregue'}>Faturado / Entregue</option>
-            <option value="cancelado" selected={pedido.status === 'cancelado'}>Cancelado (estorna estoque)</option>
+            <option value="novo" selected={pedido.status === 'novo'}>1. Novo / Aguardando</option>
+            <option value="separacao" selected={pedido.status === 'separacao'}>2. Em separação</option>
+            <option value="emissao_nota" selected={pedido.status === 'emissao_nota'}>3. 🧾 Emissão de Nota Fiscal</option>
+            <option value="entregue" selected={pedido.status === 'entregue'}>4. Faturado / Entregue</option>
+            <option value="cancelado" selected={pedido.status === 'cancelado'}>✕ Cancelado (estorna estoque)</option>
           </select>
         </p>
         <button style="width:100%">Atualizar situação</button>
       </form>
+      <div style="margin-top:10px;display:flex;gap:4px;flex-wrap:wrap;font-size:11px">
+        <span class={`tag ${pedido.status === 'novo' ? '' : 'off'}`}>1. Novo</span>
+        <span class={`tag ${pedido.status === 'separacao' ? 'f' : 'off'}`}>2. Separação</span>
+        <span
+          class="tag"
+          style={
+            pedido.status === 'emissao_nota'
+              ? 'background:#ede9fe;color:#6d28d9;font-weight:800'
+              : 'background:#e5e7eb;color:#4b5563'
+          }
+        >
+          3. Emissão de Nota
+        </span>
+        <span
+          class="tag"
+          style={
+            pedido.status === 'entregue'
+              ? 'background:#dcfce7;color:#166534;font-weight:800'
+              : 'background:#e5e7eb;color:#4b5563'
+          }
+        >
+          4. Entregue
+        </span>
+      </div>
     </div>
+  </div>
+
+  <!-- Fase / Painel de Emissão de Nota Fiscal de Serviço — Prefeitura de Belo Horizonte (BHISS Digital) -->
+  <div class="card" style="border-left:4px solid #0f766e" id="painel-nfse-bh">
+    <div class="row" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">
+      <div>
+        <h2 style="margin:0;color:#0f766e">🏛️ Emissão de NFS-e — Prefeitura de Belo Horizonte (BHISS Digital)</h2>
+        <small class="muted">
+          Utiliza automaticamente os dados deste pedido (Cliente/Tomador, itens, endereço e valor) para gerar o XML ABRASF 1.00 (IBGE 3106200) e emitir a Nota Fiscal de Serviço.
+        </small>
+      </div>
+      <span class="spacer"></span>
+      {pedido.nfse_status === 'AUTORIZADA' ? (
+        <span class="tag" style="background:#dcfce7;color:#166534;font-weight:800">
+          ✓ NFS-e Autorizada #{pedido.nfse_numero}
+        </span>
+      ) : pedido.nfse_status === 'PROCESSANDO' ? (
+        <span class="tag f" style="font-weight:800">⏳ Em processamento na PBH</span>
+      ) : pedido.nfse_status === 'REJEITADA' ? (
+        <span class="tag" style="background:#fee2e2;color:#b91c1c;font-weight:800">✕ Rejeitada</span>
+      ) : (
+        <span class="tag off">Não emitida</span>
+      )}
+    </div>
+
+    {pedido.nfse_mensagem && (
+      <div
+        class={`msg ${pedido.nfse_status === 'REJEITADA' ? 'err' : 'ok'}`}
+        style="margin-bottom:12px;font-size:13px"
+      >
+        {pedido.nfse_mensagem}
+      </div>
+    )}
+
+    {(pedido.nfse_numero || pedido.nfse_rps_numero) && (
+      <div
+        style="padding:12px 14px;background:#f0fdfa;border:1px solid #99f6e4;border-radius:10px;margin-bottom:12px;font-size:13px"
+      >
+        <div class="row" style="gap:18px;flex-wrap:wrap">
+          {pedido.nfse_numero && (
+            <div><strong>Nº NFS-e PBH:</strong> <span style="color:#0f766e;font-weight:800">{pedido.nfse_numero}</span></div>
+          )}
+          {pedido.nfse_codigo_verificacao && (
+            <div><strong>Cód. Verificação:</strong> <code>{pedido.nfse_codigo_verificacao}</code></div>
+          )}
+          {pedido.nfse_rps_numero && (
+            <div><strong>RPS:</strong> {pedido.nfse_rps_numero} / Série {pedido.nfse_rps_serie || 'RPS'}</div>
+          )}
+          {pedido.nfse_protocolo && (
+            <div><strong>Protocolo:</strong> <code>{pedido.nfse_protocolo}</code></div>
+          )}
+          {pedido.nfse_emitida_em && (
+            <div class="muted">Emitida em: {pedido.nfse_emitida_em}</div>
+          )}
+        </div>
+        <div class="row" style="gap:8px;margin-top:10px;flex-wrap:wrap">
+          {pedido.nfse_link && (
+            <a href={pedido.nfse_link} target="_blank" rel="noopener" class="btn sm" style="background:#0f766e;border-color:#0f766e">
+              🏛️ Consultar no Portal BHISS PBH ↗
+            </a>
+          )}
+          {pedido.nfse_xml_envio && (
+            <a href={`/api/nfse-xml?pedido=${pedido.id}&tipo=envio`} class="btn sec sm">
+              ⬇️ Baixar XML ABRASF (Envio PBH)
+            </a>
+          )}
+          {pedido.nfse_xml_retorno && (
+            <a href={`/api/nfse-xml?pedido=${pedido.id}&tipo=retorno`} class="btn sec sm">
+              ⬇️ Baixar XML Retorno
+            </a>
+          )}
+          <form method="post" style="display:inline">
+            <input type="hidden" name="_acao" value="consultar_nfse_bh" />
+            <button class="sec sm">🔄 Consultar Status na PBH</button>
+          </form>
+        </div>
+      </div>
+    )}
+
+    <form method="post" class="grid">
+      <input type="hidden" name="_acao" value="emitir_nfse_bh" />
+
+      <div class="c3">
+        <label>Valor dos Serviços (R$)</label>
+        <input
+          name="nfse_valor_servicos"
+          type="number"
+          step="0.01"
+          min="0.01"
+          value={valorBaseNfse.toFixed(2)}
+        />
+      </div>
+      <div class="c3">
+        <label>Item Lista Serviço (LC 116)</label>
+        <input name="nfse_item_lista" value={cfgPag?.nfse_bh_item_lista_servico || '14.01'} />
+      </div>
+      <div class="c3">
+        <label>Cód. Tributação BH (9 díg.)</label>
+        <input name="nfse_codigo_tributacao" value={cfgPag?.nfse_bh_codigo_tributacao || '140100188'} />
+      </div>
+      <div class="c3">
+        <label>Alíquota ISS (%)</label>
+        <input
+          name="nfse_aliquota_iss"
+          type="number"
+          step="0.01"
+          min="0"
+          max="10"
+          value={Number(cfgPag?.nfse_bh_aliquota_iss ?? 2.0).toFixed(2)}
+        />
+      </div>
+
+      <div class="c12">
+        <label>Discriminação dos Serviços na NFS-e (preenchida automaticamente com os itens do pedido)</label>
+        <textarea name="nfse_discriminacao" rows="3" style="font-size:13px">{discriminacaoPadraoNfse}</textarea>
+      </div>
+
+      <div class="c12 row" style="gap:10px;flex-wrap:wrap;align-items:center">
+        <button
+          style="background:#0f766e;border-color:#0f766e;font-weight:700"
+          disabled={pedido.status === 'cancelado'}
+        >
+          🏛️ {pedido.nfse_numero ? 'Reemitir / Gerar Novo RPS (PBH)' : 'Emitir NFS-e Belo Horizonte (BHISS)'}
+        </button>
+        <span class="muted" style="font-size:12px">
+          Ambiente: <strong>{cfgPag?.nfse_bh_ambiente || 'HOMOLOGACAO'}</strong> ·
+          Modo: <strong>{cfgPag?.nfse_bh_modo_envio || 'HOMOLOGACAO_SIMULADA'}</strong> ·
+          Próx. RPS: <strong>{cfgPag?.nfse_bh_proximo_rps ?? 1}/{cfgPag?.nfse_bh_serie_rps || 'RPS'}</strong>
+        </span>
+        <span class="spacer"></span>
+        <a class="btn sec sm" href="/nfse">📤 Central de Transmissão</a>
+        <a class="btn sec sm" href="/loja-config">⚙️ Configurar NFS-e BH</a>
+      </div>
+    </form>
+
+    {(pedido.nfse_numero || pedido.nfse_protocolo) && pedido.nfse_status !== 'CANCELADA' && (
+      <details style="margin-top:10px;border-top:1px solid #e2e8f0;padding-top:10px">
+        <summary style="cursor:pointer;font-size:12.5px;font-weight:700;color:#b91c1c">
+          ✕ Cancelar NFS-e na Prefeitura de Belo Horizonte
+        </summary>
+        <form method="post" class="grid" style="margin-top:10px">
+          <input type="hidden" name="_acao" value="cancelar_nfse_bh" />
+          <div class="c3">
+            <label>Código de Cancelamento PBH</label>
+            <select name="nfse_codigo_cancelamento">
+              <option value="2">2 — Serviço não prestado</option>
+              <option value="1">1 — Erro na emissão</option>
+              <option value="4">4 — Duplicidade da nota</option>
+            </select>
+          </div>
+          <div class="c7">
+            <label>Justificativa do Cancelamento</label>
+            <input name="nfse_justificativa_cancelamento" placeholder="Ex: Erro no preenchimento / serviço cancelado" />
+          </div>
+          <div class="c2" style="display:flex;align-items:flex-end">
+            <button class="sec" style="width:100%;border-color:#dc2626;color:#dc2626;font-weight:700">
+              Cancelar Nota
+            </button>
+          </div>
+        </form>
+      </details>
+    )}
+
+    <details style="margin-top:12px;border-top:1px solid #e2e8f0;padding-top:10px">
+      <summary style="cursor:pointer;font-size:12.5px;font-weight:700;color:#475569">
+        ✍️ Já transmitiu o XML manualmente no portal BHISS? Registrar número oficial da NFS-e neste pedido
+      </summary>
+      <form method="post" class="grid" style="margin-top:10px">
+        <input type="hidden" name="_acao" value="registrar_nfse_manual" />
+        <div class="c3">
+          <label>Nº Oficial NFS-e PBH *</label>
+          <input name="nfse_numero_manual" value={pedido.nfse_numero ?? ''} placeholder="Ex: 202600000000123" required />
+        </div>
+        <div class="c3">
+          <label>Código de Verificação</label>
+          <input name="nfse_cod_verificacao_manual" value={pedido.nfse_codigo_verificacao ?? ''} placeholder="Ex: AB12CD34" />
+        </div>
+        <div class="c4">
+          <label>Link de Consulta / DANFSE (opcional)</label>
+          <input name="nfse_link_manual" value={pedido.nfse_link ?? ENDPOINTS_PBH_BHISS.PORTAL_CONSULTA} />
+        </div>
+        <div class="c2" style="display:flex;align-items:flex-end">
+          <button class="sec" style="width:100%">Salvar Nº</button>
+        </div>
+      </form>
+    </details>
   </div>
 
   <div class="card" style="border-left:4px solid #820ad1">

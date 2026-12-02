@@ -11,6 +11,7 @@ import {
   validarUrlExternaSegura,
 } from '../lib/empresa-service';
 import { onlyDigits, str } from '../lib/validate';
+import { testarConexaoTransmissorNfse } from '../lib/nfse-bh';
 
 const u = Astro.locals.user!;
 const validColor = (c: string, def: string) => (/^#[0-9a-fA-F]{6}$/.test(c) ? c : def);
@@ -21,6 +22,8 @@ let msgEmailTeste = '';
 let emailTesteOk = false;
 let msgInstagram = '';
 let instagramOk = false;
+let msgNfseTeste = '';
+let nfseTesteOk = false;
 
 let emp = await db()
   .prepare(
@@ -61,7 +64,26 @@ let emp = await db()
             COALESCE(NULLIF(instagram_perfil, ''), rodape_instagram) AS instagram_perfil,
             instagram_access_token,
             COALESCE(instagram_carrossel_limite, 6) AS instagram_carrossel_limite,
-            instagram_ultima_sinc
+            instagram_ultima_sinc,
+            COALESCE(nfse_bh_ativo, 0) AS nfse_bh_ativo,
+            COALESCE(NULLIF(nfse_bh_ambiente, ''), 'HOMOLOGACAO') AS nfse_bh_ambiente,
+            COALESCE(NULLIF(nfse_bh_modo_envio, ''), 'HOMOLOGACAO_SIMULADA') AS nfse_bh_modo_envio,
+            nfse_bh_inscricao_municipal,
+            COALESCE(NULLIF(nfse_bh_item_lista_servico, ''), '14.01') AS nfse_bh_item_lista_servico,
+            COALESCE(NULLIF(nfse_bh_codigo_tributacao, ''), '140100188') AS nfse_bh_codigo_tributacao,
+            COALESCE(nfse_bh_aliquota_iss, 2.0) AS nfse_bh_aliquota_iss,
+            COALESCE(nfse_bh_natureza_operacao, 1) AS nfse_bh_natureza_operacao,
+            COALESCE(nfse_bh_optante_simples, 1) AS nfse_bh_optante_simples,
+            COALESCE(nfse_bh_regime_especial, 6) AS nfse_bh_regime_especial,
+            COALESCE(NULLIF(nfse_bh_serie_rps, ''), 'RPS') AS nfse_bh_serie_rps,
+            COALESCE(nfse_bh_proximo_rps, 1) AS nfse_bh_proximo_rps,
+            nfse_bh_api_url,
+            nfse_bh_api_token,
+            nfse_bh_cert_pem,
+            nfse_bh_chave_pem,
+            nfse_bh_cert_pfx_b64,
+            nfse_bh_cert_senha,
+            nfse_bh_cert_nome
        FROM empresas WHERE id = ?`,
   )
   .bind(u.empresaId)
@@ -149,6 +171,40 @@ if (Astro.request.method === 'POST') {
     1,
     Math.min(20, Math.round(Number(f.get('instagram_carrossel_limite')) || 6)),
   );
+  const nfseBhAtivo = f.get('nfse_bh_ativo') ? 1 : 0;
+  const nfseBhAmbiente = f.get('nfse_bh_ambiente') === 'PRODUCAO' ? 'PRODUCAO' : 'HOMOLOGACAO';
+  const rawModoNfse = String(f.get('nfse_bh_modo_envio') ?? 'HOMOLOGACAO_SIMULADA');
+  const nfseBhModoEnvio = [
+    'FOCUS_NFE',
+    'NUVEM_FISCAL',
+    'PROXY_PBH_ABRASF',
+    'CF_MTLS_DIRETO',
+    'HOMOLOGACAO_SIMULADA',
+  ].includes(rawModoNfse)
+    ? rawModoNfse
+    : 'HOMOLOGACAO_SIMULADA';
+  const nfseBhInscricaoMunicipal = onlyDigits(str(f, 'nfse_bh_inscricao_municipal', 20));
+  const nfseBhItemListaServico = str(f, 'nfse_bh_item_lista_servico', 15) || '14.01';
+  const nfseBhCodigoTributacao = onlyDigits(str(f, 'nfse_bh_codigo_tributacao', 20)) || '140100188';
+  const nfseBhAliquotaIss = Math.max(
+    0,
+    Math.min(10, Math.round((Number(String(f.get('nfse_bh_aliquota_iss') ?? '2').replace(',', '.')) || 0) * 100) / 100),
+  );
+  const nfseBhOptanteSimples = Number(f.get('nfse_bh_optante_simples')) === 2 ? 2 : 1;
+  const nfseBhSerieRps = (str(f, 'nfse_bh_serie_rps', 5) || 'RPS').toUpperCase();
+  const nfseBhProximoRps = Math.max(1, Math.round(Number(f.get('nfse_bh_proximo_rps')) || 1));
+  const nfseBhApiUrl = str(f, 'nfse_bh_api_url', 300);
+  const nfseBhApiToken = str(f, 'nfse_bh_api_token', 300);
+  const removerCertNfse = Boolean(f.get('remover_cert_nfse'));
+  const novoPfxB64 = str(f, 'nfse_bh_cert_pfx_b64', 200_000).replace(/\s+/g, '');
+  const novoCertNome = str(f, 'nfse_bh_cert_nome', 140);
+  const nfseBhCertPfxB64 = removerCertNfse ? '' : novoPfxB64 || String(emp.nfse_bh_cert_pfx_b64 || '');
+  const nfseBhCertNome = removerCertNfse ? '' : novoCertNome || String(emp.nfse_bh_cert_nome || '');
+  const novaCertSenha = str(f, 'nfse_bh_cert_senha', 120);
+  const nfseBhCertSenha = removerCertNfse ? '' : novaCertSenha || String(emp.nfse_bh_cert_senha || '');
+  const nfseBhCertPem = removerCertNfse ? '' : str(f, 'nfse_bh_cert_pem', 40_000);
+  const nfseBhChavePem = removerCertNfse ? '' : str(f, 'nfse_bh_chave_pem', 40_000);
+  const urlNfseLocalDev = !import.meta.env.PROD && /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(nfseBhApiUrl);
 
   if (
     lojaLogo &&
@@ -166,6 +222,8 @@ if (Astro.request.method === 'POST') {
     erro = 'O Link de Cobrança Nubank padrão deve ser uma URL https:// externa válida.';
   } else if (!validarUrlExternaSegura(emailWebhookUrl)) {
     erro = 'A URL de Webhook de E-mail deve usar protocolo seguro https:// para um domínio público válido.';
+  } else if (nfseBhApiUrl && !urlNfseLocalDev && !validarUrlExternaSegura(nfseBhApiUrl)) {
+    erro = 'A URL do Gateway / Transmissor mTLS NFS-e BH deve usar protocolo seguro https:// para um domínio público válido.';
   } else {
     await db()
       .prepare(
@@ -182,7 +240,13 @@ if (Astro.request.method === 'POST') {
                 nupay_merchant_key = ?, nupay_merchant_token = ?,
                 infinitepay_ativo = ?, infinitepay_handle = ?, infinitepay_api_key = ?,
                 email_notificacoes_ativo = ?, resend_api_key = ?, email_remetente = ?, email_webhook_url = ?,
-                instagram_carrossel_ativo = ?, instagram_perfil = ?, instagram_access_token = ?, instagram_carrossel_limite = ?
+                instagram_carrossel_ativo = ?, instagram_perfil = ?, instagram_access_token = ?, instagram_carrossel_limite = ?,
+                nfse_bh_ativo = ?, nfse_bh_ambiente = ?, nfse_bh_modo_envio = ?, nfse_bh_inscricao_municipal = ?,
+                nfse_bh_item_lista_servico = ?, nfse_bh_codigo_tributacao = ?, nfse_bh_aliquota_iss = ?,
+                nfse_bh_optante_simples = ?, nfse_bh_serie_rps = ?, nfse_bh_proximo_rps = ?,
+                nfse_bh_api_url = ?, nfse_bh_api_token = ?,
+                nfse_bh_cert_pem = ?, nfse_bh_chave_pem = ?,
+                nfse_bh_cert_pfx_b64 = ?, nfse_bh_cert_senha = ?, nfse_bh_cert_nome = ?
           WHERE id = ?`,
       )
       .bind(
@@ -238,6 +302,23 @@ if (Astro.request.method === 'POST') {
         instagramPerfil || null,
         instagramAccessToken || null,
         instagramCarrosselLimite,
+        nfseBhAtivo,
+        nfseBhAmbiente,
+        nfseBhModoEnvio,
+        nfseBhInscricaoMunicipal || null,
+        nfseBhItemListaServico,
+        nfseBhCodigoTributacao,
+        nfseBhAliquotaIss,
+        nfseBhOptanteSimples,
+        nfseBhSerieRps,
+        nfseBhProximoRps,
+        nfseBhApiUrl || null,
+        nfseBhApiToken || null,
+        nfseBhCertPem || null,
+        nfseBhChavePem || null,
+        nfseBhCertPfxB64 || null,
+        nfseBhCertSenha || null,
+        nfseBhCertNome || null,
         u.empresaId,
       )
       .run();
@@ -295,8 +376,31 @@ if (Astro.request.method === 'POST') {
       instagram_perfil: instagramPerfil,
       instagram_access_token: instagramAccessToken,
       instagram_carrossel_limite: instagramCarrosselLimite,
+      nfse_bh_ativo: nfseBhAtivo,
+      nfse_bh_ambiente: nfseBhAmbiente,
+      nfse_bh_modo_envio: nfseBhModoEnvio,
+      nfse_bh_inscricao_municipal: nfseBhInscricaoMunicipal,
+      nfse_bh_item_lista_servico: nfseBhItemListaServico,
+      nfse_bh_codigo_tributacao: nfseBhCodigoTributacao,
+      nfse_bh_aliquota_iss: nfseBhAliquotaIss,
+      nfse_bh_optante_simples: nfseBhOptanteSimples,
+      nfse_bh_serie_rps: nfseBhSerieRps,
+      nfse_bh_proximo_rps: nfseBhProximoRps,
+      nfse_bh_api_url: nfseBhApiUrl,
+      nfse_bh_api_token: nfseBhApiToken,
+      nfse_bh_cert_pem: nfseBhCertPem,
+      nfse_bh_chave_pem: nfseBhChavePem,
+      nfse_bh_cert_pfx_b64: nfseBhCertPfxB64,
+      nfse_bh_cert_senha: nfseBhCertSenha,
+      nfse_bh_cert_nome: nfseBhCertNome,
     };
     ok = true;
+
+    if (f.get('testar_conexao_nfse') === '1') {
+      const resNfse = await testarConexaoTransmissorNfse(db(), u.empresaId);
+      nfseTesteOk = resNfse.ok;
+      msgNfseTeste = resNfse.mensagem;
+    }
 
     if (f.get('testar_email_resend') === '1') {
       const destTeste = str(f, 'email_destino_teste', 140) || rodapeEmail;
@@ -459,6 +563,7 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
   {ok && <div class="msg ok">Personalização da loja salva com sucesso!</div>}
   {msgEmailTeste && <div class={`msg ${emailTesteOk ? 'ok' : 'err'}`}>{msgEmailTeste}</div>}
   {msgInstagram && <div class={`msg ${instagramOk ? 'ok' : 'err'}`}>{msgInstagram}</div>}
+  {msgNfseTeste && <div class={`msg ${nfseTesteOk ? 'ok' : 'err'}`}>{msgNfseTeste}</div>}
 
   <form method="post" id="form-loja">
     <div class="card cfg-card" style="border-left:4px solid #334155">
@@ -1163,6 +1268,234 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
       </div>
     </div>
 
+    <div class="card cfg-card" style="border-left:4px solid #0f766e">
+      <div class="cfg-head" role="button" tabindex="0" aria-expanded="false">
+        <h2 style="color:#0f766e">🏛️ Emissão de NFS-e — Prefeitura de Belo Horizonte (BHISS Digital · ABRASF 1.00)</h2>
+        <span class="cfg-toggle-hint"><span class="cfg-toggle-lbl">Clique para abrir</span> <span class="cfg-chevron">▼</span></span>
+      </div>
+      <div class="cfg-body">
+        <p class="muted" style="margin-top:8px;font-size:13px">
+          Configure os parâmetros fiscais da <strong>Prefeitura de Belo Horizonte (MG · IBGE 3106200)</strong> para gerar o XML padrão <strong>ABRASF 1.00 (BHISS Digital)</strong> e emitir NFS-e diretamente na fase <strong>Emissão de Nota Fiscal</strong> dos pedidos.
+        </p>
+        <div class="grid">
+          <div class="c12">
+            <label
+              class="check"
+              style="font-size:14.5px;font-weight:700;color:#115e59;padding:10px 12px;background:#f0fdfa;border:1.5px solid #5eead4;border-radius:8px"
+            >
+              <input type="checkbox" name="nfse_bh_ativo" value="1" checked={Number(emp.nfse_bh_ativo ?? 0) === 1} />
+              Habilitar painel de Emissão de NFS-e (Belo Horizonte / BHISS Digital) nos Pedidos
+            </label>
+          </div>
+
+          <div class="c4">
+            <label>Ambiente PBH / BHISS</label>
+            <select name="nfse_bh_ambiente">
+              <option value="HOMOLOGACAO" selected={(emp.nfse_bh_ambiente || 'HOMOLOGACAO') === 'HOMOLOGACAO'}>
+                🧪 Homologação (Testes BHISS)
+              </option>
+              <option value="PRODUCAO" selected={emp.nfse_bh_ambiente === 'PRODUCAO'}>
+                🏛️ Produção (Emissão Fiscal Real)
+              </option>
+            </select>
+          </div>
+
+          <div class="c5">
+            <label>Modo de Transmissão para a PBH</label>
+            <select name="nfse_bh_modo_envio">
+              <option value="HOMOLOGACAO_SIMULADA" selected={(emp.nfse_bh_modo_envio || 'HOMOLOGACAO_SIMULADA') === 'HOMOLOGACAO_SIMULADA'}>
+                🧪 Gerar XML ABRASF BHISS + Simulação Homologação
+              </option>
+              <option value="FOCUS_NFE" selected={emp.nfse_bh_modo_envio === 'FOCUS_NFE'}>
+                🔌 API Focus NFe (Homologado PBH/BHISS com Certificado A1)
+              </option>
+              <option value="PROXY_PBH_ABRASF" selected={emp.nfse_bh_modo_envio === 'PROXY_PBH_ABRASF'}>
+                🔐 Transmissor mTLS Próprio → SOAP BHISS Digital (npm run nfse:transmissor)
+              </option>
+              <option value="CF_MTLS_DIRETO" selected={emp.nfse_bh_modo_envio === 'CF_MTLS_DIRETO'}>
+                ⚡ Cloudflare mTLS Direto → SOAP BHISS Digital (binding PBH_MTLS + PEM)
+              </option>
+              <option value="NUVEM_FISCAL" selected={emp.nfse_bh_modo_envio === 'NUVEM_FISCAL'}>
+                ☁️ API Nuvem Fiscal (OAuth2 REST — client_id:client_secret)
+              </option>
+            </select>
+          </div>
+
+          <div class="c3">
+            <label>Inscrição Municipal (PBH) *</label>
+            <input
+              name="nfse_bh_inscricao_municipal"
+              value={emp.nfse_bh_inscricao_municipal ?? ''}
+              maxlength="20"
+              placeholder="Somente números"
+            />
+          </div>
+
+          <div class="c3">
+            <label>Item Lista de Serviço (LC 116)</label>
+            <input
+              name="nfse_bh_item_lista_servico"
+              value={emp.nfse_bh_item_lista_servico || '14.01'}
+              maxlength="15"
+              placeholder="Ex: 14.01"
+            />
+          </div>
+
+          <div class="c3">
+            <label>Cód. Tributação Município BH (9 díg.)</label>
+            <input
+              name="nfse_bh_codigo_tributacao"
+              value={emp.nfse_bh_codigo_tributacao || '140100188'}
+              maxlength="20"
+              placeholder="Ex: 140100188"
+            />
+          </div>
+
+          <div class="c2">
+            <label>Alíquota ISS (%)</label>
+            <input
+              name="nfse_bh_aliquota_iss"
+              type="number"
+              step="0.01"
+              min="0"
+              max="10"
+              value={Number(emp.nfse_bh_aliquota_iss ?? 2.0).toFixed(2)}
+            />
+          </div>
+
+          <div class="c2">
+            <label>Série RPS</label>
+            <input
+              name="nfse_bh_serie_rps"
+              value={emp.nfse_bh_serie_rps || 'RPS'}
+              maxlength="5"
+              placeholder="RPS"
+            />
+          </div>
+
+          <div class="c2">
+            <label>Próximo Nº RPS</label>
+            <input
+              name="nfse_bh_proximo_rps"
+              type="number"
+              min="1"
+              step="1"
+              value={emp.nfse_bh_proximo_rps ?? 1}
+            />
+          </div>
+
+          <div class="c4">
+            <label>Optante pelo Simples Nacional</label>
+            <select name="nfse_bh_optante_simples">
+              <option value="1" selected={Number(emp.nfse_bh_optante_simples ?? 1) === 1}>1 — Sim (Optante Simples Nacional)</option>
+              <option value="2" selected={Number(emp.nfse_bh_optante_simples) === 2}>2 — Não</option>
+            </select>
+          </div>
+
+          <div class="c4">
+            <label>URL do Gateway Fiscal / Transmissor mTLS PBH</label>
+            <input
+              name="nfse_bh_api_url"
+              value={emp.nfse_bh_api_url ?? ''}
+              placeholder="https://seu-transmissor/transmitir ou https://api.focusnfe.com.br"
+            />
+          </div>
+
+          <div class="c4">
+            <label>Token / API Key (ou <code>client_id:client_secret</code> Nuvem Fiscal)</label>
+            <input
+              type="password"
+              name="nfse_bh_api_token"
+              value={emp.nfse_bh_api_token ?? ''}
+              placeholder="Token Bearer / API Key / client_id:client_secret"
+            />
+          </div>
+
+          <div class="c12" style="margin-top:6px">
+            <div style="padding:14px 16px;background:#f8fafc;border:1.5px solid #99f6e4;border-radius:10px">
+              <div class="row" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">
+                <strong style="color:#0f766e;font-size:14px">🔐 Certificado Digital ICP-Brasil A1 (Assinatura XMLDSig + mTLS PBH)</strong>
+                <span class="spacer"></span>
+                {emp.nfse_bh_cert_pfx_b64 && (
+                  <span class="tag" style="background:#dcfce7;color:#166534;font-weight:700">
+                    ✓ .PFX carregado ({emp.nfse_bh_cert_nome || 'certificado.pfx'})
+                  </span>
+                )}
+                {emp.nfse_bh_cert_pem && emp.nfse_bh_chave_pem && (
+                  <span class="tag" style="background:#dcfce7;color:#166534;font-weight:700">
+                    ✓ PEM (XMLDSig direto ativo)
+                  </span>
+                )}
+              </div>
+              <small class="muted" style="display:block;margin-bottom:10px">
+                Envie seu certificado A1 <strong><code>.pfx</code> / <code>.p12</code> + senha</strong> (usado pelo Transmissor mTLS <code>npm run nfse:transmissor</code>) e/ou informe o <strong>Certificado X.509 PEM + Chave Privada PEM</strong> para assinar o XML (XMLDSig RSA-SHA1) diretamente no Backoffice.
+              </small>
+              <div class="grid">
+                <div class="c5">
+                  <label>Enviar Certificado A1 (<code>.pfx</code> ou <code>.p12</code>)</label>
+                  <input type="file" id="inp-file-pfx" accept=".pfx,.p12,application/x-pkcs12" />
+                  <input type="hidden" name="nfse_bh_cert_pfx_b64" id="inp-pfx-b64" value="" />
+                  <input type="hidden" name="nfse_bh_cert_nome" id="inp-pfx-nome" value="" />
+                  <small id="lbl-pfx-status" class="muted" style="display:block;margin-top:3px">
+                    {emp.nfse_bh_cert_pfx_b64 ? `Atual: ${emp.nfse_bh_cert_nome || 'certificado.pfx'} (selecione outro apenas para substituir)` : 'Nenhum .pfx carregado.'}
+                  </small>
+                </div>
+                <div class="c4">
+                  <label>Senha do Certificado A1 (.pfx)</label>
+                  <input
+                    type="password"
+                    name="nfse_bh_cert_senha"
+                    value=""
+                    placeholder={emp.nfse_bh_cert_senha ? '•••••••• (salva — digite apenas para trocar)' : 'Senha do arquivo .pfx'}
+                  />
+                </div>
+                <div class="c3" style="display:flex;align-items:flex-end">
+                  {(emp.nfse_bh_cert_pfx_b64 || emp.nfse_bh_cert_pem || emp.nfse_bh_chave_pem) && (
+                    <label class="check" style="font-size:12.5px;color:#b91c1c;margin-bottom:8px">
+                      <input type="checkbox" name="remover_cert_nfse" value="1" />
+                      Remover certificado salvo
+                    </label>
+                  )}
+                </div>
+
+                <div class="c6">
+                  <label>Certificado X.509 PEM (opcional — assinatura XMLDSig direta)</label>
+                  <textarea
+                    name="nfse_bh_cert_pem"
+                    rows="3"
+                    style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px"
+                    placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"
+                  >{emp.nfse_bh_cert_pem ?? ''}</textarea>
+                </div>
+                <div class="c6">
+                  <label>Chave Privada RSA PEM sem senha (opcional — assinatura XMLDSig direta)</label>
+                  <textarea
+                    name="nfse_bh_chave_pem"
+                    rows="3"
+                    style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px"
+                    placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"
+                  >{emp.nfse_bh_chave_pem ?? ''}</textarea>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="c12 row" style="gap:10px;align-items:center;flex-wrap:wrap">
+            <button
+              type="submit"
+              name="testar_conexao_nfse"
+              value="1"
+              class="sec"
+              style="border-color:#0f766e;color:#0f766e;font-weight:700"
+            >
+              🔌 Salvar e Testar Conexão Transmissor PBH
+            </button>
+            <a class="btn sec sm" href="/nfse">📤 Abrir Central de Transmissão NFS-e (/nfse)</a>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div class="card cfg-card" style="border-left:4px solid #eab308">
       <div class="cfg-head" role="button" tabindex="0" aria-expanded="false">
         <h2>🎨 Cores da Loja</h2>
@@ -1599,6 +1932,31 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
           inpInstaImg.value = canvas.toDataURL('image/jpeg', 0.84);
         };
         img.src = String(reader.result);
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+  // Converte arquivo .pfx/.p12 do Certificado A1 para Base64 para envio ao Transmissor mTLS PBH
+  const inpFilePfx = document.getElementById('inp-file-pfx');
+  const inpPfxB64 = document.getElementById('inp-pfx-b64');
+  const inpPfxNome = document.getElementById('inp-pfx-nome');
+  const lblPfxStatus = document.getElementById('lbl-pfx-status');
+  if (inpFilePfx && inpPfxB64) {
+    inpFilePfx.addEventListener('change', () => {
+      const file = inpFilePfx.files && inpFilePfx.files[0];
+      if (!file) return;
+      if (file.size > 120000) {
+        alert('O arquivo .pfx selecionado é muito grande (máximo 120 KB).');
+        inpFilePfx.value = '';
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result || '');
+        const idx = res.indexOf('base64,');
+        inpPfxB64.value = idx >= 0 ? res.slice(idx + 7) : res;
+        if (inpPfxNome) inpPfxNome.value = file.name || 'certificado.pfx';
+        if (lblPfxStatus) lblPfxStatus.textContent = 'Pronto para salvar: ' + file.name;
       };
       reader.readAsDataURL(file);
     });

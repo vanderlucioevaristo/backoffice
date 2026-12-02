@@ -18,6 +18,12 @@ export const STATUS_PEDIDO_INFO: Record<
     bg: '#fef3c7',
     mensagem: 'Ótima notícia! Os produtos do seu pedido já estão sendo separados e preparados para envio/entrega.',
   },
+  emissao_nota: {
+    titulo: 'Emissão de Nota Fiscal',
+    cor: '#6d28d9',
+    bg: '#ede9fe',
+    mensagem: 'Seu pedido entrou na fase de emissão de Nota Fiscal de Serviço (NFS-e). Em breve estará pronto para entrega/retirada.',
+  },
   entregue: {
     titulo: 'Faturado / Entregue',
     cor: '#166534',

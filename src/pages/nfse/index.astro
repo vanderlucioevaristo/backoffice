@@ -1,0 +1,522 @@
+---
+import Layout from '../../layouts/Layout.astro';
+import { db } from '../../lib/auth';
+import { formatMoney } from '../../lib/validate';
+import {
+  transmitirArquivoXmlNfse,
+  transmitirLotePedidosNfse,
+  consultarStatusNfseBeloHorizonte,
+  testarConexaoTransmissorNfse,
+  ENDPOINTS_PBH_BHISS,
+  type OperacaoBhiss,
+} from '../../lib/nfse-bh';
+
+const u = Astro.locals.user!;
+let msgOk = '';
+let msgErro = '';
+
+if (Astro.request.method === 'POST') {
+  const f = await Astro.request.formData();
+  const acao = String(f.get('_acao') || '');
+
+  try {
+    if (acao === 'testar_conexao') {
+      const r = await testarConexaoTransmissorNfse(db(), u.empresaId);
+      if (r.ok) msgOk = r.mensagem;
+      else msgErro = r.mensagem;
+    } else if (acao === 'transmitir_arquivo_xml') {
+      let xmlConteudo = String(f.get('xml_conteudo') || '').trim();
+      let nomeArquivo = String(f.get('nome_arquivo') || '').trim();
+      const arquivo = f.get('arquivo_xml');
+      if (arquivo && typeof arquivo === 'object' && 'text' in arquivo && (arquivo as File).size > 0) {
+        const fileObj = arquivo as File;
+        if (fileObj.size > 5 * 1024 * 1024) {
+          throw new Error('O arquivo XML excede o limite de 5 MB.');
+        }
+        xmlConteudo = (await fileObj.text()).trim();
+        nomeArquivo = fileObj.name || nomeArquivo;
+      }
+      const opRaw = String(f.get('operacao') || 'AUTO') as OperacaoBhiss | 'AUTO';
+      const pedidoIdVinc = Number(f.get('pedido_id')) || null;
+
+      const res = await transmitirArquivoXmlNfse(db(), {
+        empresaId: u.empresaId,
+        xmlConteudo,
+        nomeArquivo: nomeArquivo || undefined,
+        operacao: opRaw,
+        pedidoId: pedidoIdVinc,
+      });
+      if (res.ok) {
+        msgOk = `${res.mensagem}${res.protocolo ? ` · Protocolo: ${res.protocolo}` : ''}`;
+      } else {
+        msgErro = res.mensagem;
+      }
+    } else if (acao === 'transmitir_lote_pedidos' || acao === 'baixar_lote_pedidos') {
+      const idsRaw = f.getAll('pedido_ids').map((x) => Number(x)).filter((x) => x > 0);
+      const apenasGerarXml = acao === 'baixar_lote_pedidos';
+      const res = await transmitirLotePedidosNfse(db(), {
+        empresaId: u.empresaId,
+        pedidoIds: idsRaw,
+        apenasGerarXml,
+      });
+      if (apenasGerarXml) {
+        return new Response(res.xmlEnvio, {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/xml; charset=utf-8',
+            'Content-Disposition': `attachment; filename="lote-rps-bh-${res.numeroLote}-${res.qtdRps}pedidos.xml"`,
+          },
+        });
+      }
+      if (res.ok) msgOk = res.mensagem;
+      else msgErro = res.mensagem;
+    } else if (acao === 'consultar_protocolo') {
+      const protocolo = String(f.get('protocolo') || '').trim();
+      const rpsNum = Number(f.get('rps_numero')) || null;
+      const pedidoId = Number(f.get('pedido_id')) || null;
+      if (!protocolo && !rpsNum && !pedidoId) {
+        throw new Error('Informe um Protocolo, Número de RPS ou Pedido para consultar na PBH.');
+      }
+      const res = await consultarStatusNfseBeloHorizonte(db(), {
+        empresaId: u.empresaId,
+        protocolo: protocolo || undefined,
+        rpsNumero: rpsNum || undefined,
+        pedidoId: pedidoId || undefined,
+      });
+      if (res.ok) msgOk = res.mensagem;
+      else msgErro = res.mensagem;
+    }
+  } catch (e: any) {
+    msgErro = e?.message || 'Erro ao processar operação de transmissão NFS-e.';
+  }
+}
+
+const emp = await db()
+  .prepare(
+    `SELECT cnpj, razao_social,
+            COALESCE(nfse_bh_ativo, 0) AS nfse_bh_ativo,
+            COALESCE(NULLIF(nfse_bh_ambiente, ''), 'HOMOLOGACAO') AS nfse_bh_ambiente,
+            COALESCE(NULLIF(nfse_bh_modo_envio, ''), 'HOMOLOGACAO_SIMULADA') AS nfse_bh_modo_envio,
+            nfse_bh_inscricao_municipal,
+            COALESCE(NULLIF(nfse_bh_serie_rps, ''), 'RPS') AS nfse_bh_serie_rps,
+            COALESCE(nfse_bh_proximo_rps, 1) AS nfse_bh_proximo_rps,
+            nfse_bh_api_url,
+            nfse_bh_cert_nome,
+            CASE WHEN nfse_bh_cert_pfx_b64 IS NOT NULL AND nfse_bh_cert_pfx_b64 != '' THEN 1 ELSE 0 END AS tem_pfx,
+            CASE WHEN nfse_bh_chave_pem IS NOT NULL AND nfse_bh_chave_pem != '' AND nfse_bh_cert_pem IS NOT NULL AND nfse_bh_cert_pem != '' THEN 1 ELSE 0 END AS tem_pem
+       FROM empresas WHERE id = ?`,
+  )
+  .bind(u.empresaId)
+  .first<any>();
+
+const { results: pedidosPendentes } = await db()
+  .prepare(
+    `SELECT p.id, p.status, p.valor_total, p.valor_frete, p.pagamento_status, p.criado_em,
+            p.nfse_status, p.nfse_numero, p.nfse_rps_numero, p.nfse_protocolo,
+            c.nome AS cliente_nome, c.documento AS cliente_doc
+       FROM loja_pedidos p
+       JOIN parceiros c ON c.id = p.parceiro_id AND c.empresa_id = p.empresa_id
+      WHERE p.empresa_id = ?
+        AND p.status != 'cancelado'
+        AND COALESCE(p.nfse_status, '') != 'AUTORIZADA'
+      ORDER BY p.id DESC
+      LIMIT 60`,
+  )
+  .bind(u.empresaId)
+  .all<any>();
+
+const { results: transmissoes } = await db()
+  .prepare(
+    `SELECT id, pedido_id, tipo, operacao, nome_arquivo, ambiente, modo_envio, assinado,
+            status, protocolo, nfse_numero, codigo_verificacao, pedidos_ids, qtd_rps,
+            mensagem, criado_em,
+            CASE WHEN xml_envio IS NOT NULL AND xml_envio != '' THEN 1 ELSE 0 END AS tem_xml_envio,
+            CASE WHEN xml_retorno IS NOT NULL AND xml_retorno != '' THEN 1 ELSE 0 END AS tem_xml_retorno
+       FROM nfse_transmissoes
+      WHERE empresa_id = ?
+      ORDER BY id DESC
+      LIMIT 40`,
+  )
+  .bind(u.empresaId)
+  .all<any>();
+
+const modoLabel: Record<string, string> = {
+  HOMOLOGACAO_SIMULADA: 'Homologação Simulada + XML ABRASF',
+  PROXY_PBH_ABRASF: 'Transmissor mTLS Próprio → SOAP PBH',
+  CF_MTLS_DIRETO: 'Cloudflare mTLS Direto → SOAP PBH',
+  FOCUS_NFE: 'API Focus NFe (Certificado A1)',
+  NUVEM_FISCAL: 'API Nuvem Fiscal (OAuth2 REST)',
+};
+---
+
+<Layout title="Transmissão NFS-e BH" active="nfse">
+  <div class="row" style="margin-bottom:14px;flex-wrap:wrap;gap:10px">
+    <div>
+      <h1 style="margin:0;color:#0f766e">🏛️ Central de Transmissão NFS-e — Belo Horizonte (BHISS Digital)</h1>
+      <small class="muted">
+        Assinatura XMLDSig (RSA-SHA1), envio de arquivos XML ABRASF 1.00, lotes de RPS por pedido e consulta de protocolos na Prefeitura de BH.
+      </small>
+    </div>
+    <span class="spacer"></span>
+    <form method="post" style="display:inline">
+      <input type="hidden" name="_acao" value="testar_conexao" />
+      <button class="sec sm">🔌 Testar Conexão PBH</button>
+    </form>
+    {u.perfil === 'admin' && (
+      <a class="btn sec sm" href="/loja-config">⚙️ Configurar Certificado e Canal</a>
+    )}
+    <a class="btn sec sm" href={ENDPOINTS_PBH_BHISS.PORTAL_CONSULTA} target="_blank" rel="noopener">
+      🌐 Portal BHISS ↗
+    </a>
+  </div>
+
+  {msgOk && <div class="msg ok" style="margin-bottom:12px">{msgOk}</div>}
+  {msgErro && <div class="msg err" style="margin-bottom:12px">{msgErro}</div>}
+
+  <!-- Resumo da Configuração Atual -->
+  <div class="card" style="border-left:4px solid #0f766e;background:#f0fdfa;padding:14px 16px">
+    <div class="row" style="gap:18px;flex-wrap:wrap;font-size:13px">
+      <div>
+        <strong>Ambiente:</strong>{' '}
+        <span class={`tag ${emp?.nfse_bh_ambiente === 'PRODUCAO' ? 'ok' : 'f'}`} style="font-weight:700">
+          {emp?.nfse_bh_ambiente === 'PRODUCAO' ? '🏛️ PRODUÇÃO' : '🧪 HOMOLOGAÇÃO'}
+        </span>
+      </div>
+      <div>
+        <strong>Canal de Transmissão:</strong>{' '}
+        <code>{modoLabel[emp?.nfse_bh_modo_envio || 'HOMOLOGACAO_SIMULADA'] || emp?.nfse_bh_modo_envio}</code>
+      </div>
+      <div>
+        <strong>Inscrição Municipal PBH:</strong>{' '}
+        {emp?.nfse_bh_inscricao_municipal ? <strong>{emp.nfse_bh_inscricao_municipal}</strong> : <span style="color:#b91c1c">Não informada</span>}
+      </div>
+      <div>
+        <strong>Certificado A1:</strong>{' '}
+        {emp?.tem_pfx ? (
+          <span class="tag" style="background:#dcfce7;color:#166534;font-weight:700">🔐 .PFX ({emp.nfse_bh_cert_nome || 'Configurado'})</span>
+        ) : emp?.tem_pem ? (
+          <span class="tag" style="background:#dcfce7;color:#166534;font-weight:700">🔐 PEM (XMLDSig pronto)</span>
+        ) : (
+          <span class="tag off">Não enviado</span>
+        )}
+      </div>
+      <div>
+        <strong>Próximo RPS:</strong> <code>{emp?.nfse_bh_proximo_rps ?? 1}/{emp?.nfse_bh_serie_rps || 'RPS'}</code>
+      </div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <!-- Card 1: Upload e Transmissão de Arquivo XML da NFS-e -->
+    <div class="card c7" style="border-left:4px solid #0284c7">
+      <h2 style="margin-top:0;color:#0369a1">📤 Transmitir Arquivo XML de NFS-e (.xml)</h2>
+      <p class="muted" style="font-size:12.5px;margin-top:0">
+        Selecione um arquivo <code>.xml</code> no padrão <strong>ABRASF 1.00 (BHISS Digital)</strong> — como <code>GerarNfseEnvio</code>, <code>EnviarLoteRpsEnvio</code> ou <code>CancelarNfseEnvio</code> — para assinar automaticamente com seu certificado A1 e transmitir à Prefeitura de Belo Horizonte.
+      </p>
+
+      <form method="post" enctype="multipart/form-data" class="grid">
+        <input type="hidden" name="_acao" value="transmitir_arquivo_xml" />
+        <input type="hidden" name="nome_arquivo" id="inp-nome-arq-xml" value="" />
+
+        <div class="c6">
+          <label>Arquivo XML da NFS-e (<code>.xml</code>)</label>
+          <input type="file" name="arquivo_xml" id="inp-file-xml" accept=".xml,text/xml,application/xml" />
+        </div>
+
+        <div class="c3">
+          <label>Operação SOAP BHISS</label>
+          <select name="operacao">
+            <option value="AUTO">Automático (detectar pela tag)</option>
+            <option value="GerarNfse">GerarNfse (Síncrono)</option>
+            <option value="RecepcionarLoteRps">RecepcionarLoteRps (Lote)</option>
+            <option value="ConsultarLoteRps">ConsultarLoteRps</option>
+            <option value="ConsultarSituacaoLoteRps">ConsultarSituacaoLoteRps</option>
+            <option value="ConsultarNfsePorRps">ConsultarNfsePorRps</option>
+            <option value="CancelarNfse">CancelarNfse</option>
+          </select>
+        </div>
+
+        <div class="c3">
+          <label>Vincular ao Pedido # (opc.)</label>
+          <input type="number" name="pedido_id" min="1" step="1" placeholder="Ex: 42" />
+        </div>
+
+        <div class="c12">
+          <label>Ou cole / revise o conteúdo XML antes de transmitir</label>
+          <textarea
+            name="xml_conteudo"
+            id="txt-xml-conteudo"
+            rows="6"
+            style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px"
+            placeholder="<?xml version=&quot;1.0&quot; encoding=&quot;UTF-8&quot;?>&#10;<GerarNfseEnvio xmlns=&quot;http://www.abrasf.org.br/nfse.xsd&quot;>...</GerarNfseEnvio>"
+          ></textarea>
+        </div>
+
+        <div class="c12 row" style="gap:10px">
+          <button style="background:#0369a1;border-color:#0369a1;font-weight:700">
+            🚀 Assinar e Transmitir Arquivo XML para a PBH
+          </button>
+          <span class="muted" style="font-size:12px">
+            Se o XML já estiver assinado (<code>&lt;Signature&gt;</code>), a assinatura original será preservada.
+          </span>
+        </div>
+      </form>
+    </div>
+
+    <!-- Card 3: Consulta rápida de Protocolo / RPS -->
+    <div class="card c5" style="border-left:4px solid #7c3aed">
+      <h2 style="margin-top:0;color:#6d28d9">🔄 Consultar Protocolo / Status na PBH</h2>
+      <p class="muted" style="font-size:12.5px;margin-top:0">
+        Lotes RPS enviados via <code>RecepcionarLoteRps</code> ou gateways assíncronos (Focus NFe / Nuvem Fiscal) retornam um protocolo. Consulte aqui para buscar o número oficial da NFS-e e atualizar o pedido.
+      </p>
+      <form method="post" class="grid">
+        <input type="hidden" name="_acao" value="consultar_protocolo" />
+        <div class="c12">
+          <label>Protocolo PBH / Referência Gateway</label>
+          <input name="protocolo" placeholder="Ex: PBH-XML-... ou EMP1-PED42-RPS10" />
+        </div>
+        <div class="c6">
+          <label>Ou Nº do RPS</label>
+          <input type="number" name="rps_numero" min="1" placeholder="Ex: 15" />
+        </div>
+        <div class="c6">
+          <label>Atualizar Pedido # (opcional)</label>
+          <input type="number" name="pedido_id" min="1" placeholder="Ex: 42" />
+        </div>
+        <div class="c12">
+          <button style="width:100%;background:#6d28d9;border-color:#6d28d9;font-weight:700">
+            🔍 Consultar na Prefeitura de BH
+          </button>
+        </div>
+      </form>
+
+      <div style="margin-top:14px;padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;font-size:12px;color:#334155">
+        <strong>💡 Transmissor mTLS Oficial (Certificado A1 .pfx):</strong>
+        <div style="margin-top:4px;line-height:1.45">
+          Para transmitir direto à PBH com seu <code>.pfx</code> (mTLS + XMLDSig), rode o transmissor incluído no projeto:
+          <pre style="margin:6px 0 0;padding:7px 9px;background:#0f172a;color:#e2e8f0;border-radius:6px;overflow-x:auto;font-size:11px">npm run nfse:transmissor</pre>
+          Ou transmita um XML avulso pelo terminal:
+          <pre style="margin:6px 0 0;padding:7px 9px;background:#0f172a;color:#e2e8f0;border-radius:6px;overflow-x:auto;font-size:11px">npm run nfse:transmitir -- --arquivo nota.xml --pfx cert.pfx --senha SENHA</pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Card 2: Gerar e Transmitir Lote RPS a partir de Pedidos -->
+  <div class="card" style="border-left:4px solid #16a34a">
+    <div class="row" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">
+      <div>
+        <h2 style="margin:0;color:#15803d">📦 Transmitir Pedidos em Lote RPS (ABRASF 1.00 — EnviarLoteRpsEnvio)</h2>
+        <small class="muted">
+          Selecione um ou mais pedidos pendentes de NFS-e para gerar um único arquivo XML de Lote RPS (até 50 pedidos) e transmitir para a PBH, avançando os pedidos para a fase <strong>Emissão de Nota Fiscal</strong>.
+        </small>
+      </div>
+    </div>
+
+    {pedidosPendentes.length === 0 ? (
+      <p class="muted" style="font-size:13px;margin:6px 0">
+        Todos os pedidos ativos já possuem NFS-e autorizada ou não há pedidos pendentes no momento.
+      </p>
+    ) : (
+      <form method="post">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:36px">
+                  <input type="checkbox" id="chk-todos-lote" title="Selecionar todos" />
+                </th>
+                <th>Pedido</th>
+                <th>Cliente / Tomador</th>
+                <th>Fase Atual</th>
+                <th>Pagamento</th>
+                <th>Status NFS-e</th>
+                <th class="num">Valor Serviço</th>
+              </tr>
+            </thead>
+            <tbody>
+              {pedidosPendentes.map((p: any) => {
+                const valServ = Math.max(0.01, Number(p.valor_total || 0) - Number(p.valor_frete || 0)) || Number(p.valor_total || 0);
+                return (
+                  <tr>
+                    <td>
+                      <input type="checkbox" class="chk-ped-lote" name="pedido_ids" value={p.id} />
+                    </td>
+                    <td>
+                      <a href={`/pedidos/${p.id}`}><strong>#{p.id}</strong></a>
+                      <div class="muted" style="font-size:11px">{String(p.criado_em || '').slice(0, 16)}</div>
+                    </td>
+                    <td>
+                      <strong>{p.cliente_nome}</strong>
+                      {p.cliente_doc && <div class="muted" style="font-size:11px">{p.cliente_doc}</div>}
+                    </td>
+                    <td><span class="tag off">{p.status}</span></td>
+                    <td>
+                      <span class={`tag ${p.pagamento_status === 'PAGO' ? 'ok' : 'f'}`}>
+                        {p.pagamento_status === 'PAGO' ? '✓ Pago' : '⏳ Pendente'}
+                      </span>
+                    </td>
+                    <td>
+                      {p.nfse_status ? (
+                        <span class={`tag ${p.nfse_status === 'REJEITADA' ? 'err' : 'f'}`}>
+                          {p.nfse_status} {p.nfse_rps_numero ? `(RPS ${p.nfse_rps_numero})` : ''}
+                        </span>
+                      ) : (
+                        <span class="muted" style="font-size:12px">Não emitida</span>
+                      )}
+                    </td>
+                    <td class="num"><strong>{formatMoney(valServ)}</strong></td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        <div class="row" style="margin-top:12px;gap:10px;flex-wrap:wrap">
+          <button
+            type="submit"
+            name="_acao"
+            value="transmitir_lote_pedidos"
+            style="background:#15803d;border-color:#15803d;font-weight:700"
+          >
+            🚀 Gerar e Transmitir Lote RPS Selecionado para a PBH
+          </button>
+          <button
+            type="submit"
+            name="_acao"
+            value="baixar_lote_pedidos"
+            class="sec"
+          >
+            ⬇️ Baixar Arquivo XML do Lote RPS (sem transmitir)
+          </button>
+        </div>
+      </form>
+    )}
+  </div>
+
+  <!-- Card 4: Histórico de Transmissões -->
+  <div class="card">
+    <h2 style="margin-top:0">📜 Histórico de Transmissões de Arquivos NFS-e ({transmissoes.length})</h2>
+    {transmissoes.length === 0 ? (
+      <p class="muted" style="font-size:13px">Nenhuma transmissão registrada ainda.</p>
+    ) : (
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Data / Hora</th>
+              <th>Arquivo / Operação</th>
+              <th>Ambiente / Canal</th>
+              <th>Status</th>
+              <th>NFS-e / Protocolo</th>
+              <th>Retorno</th>
+              <th>Ações</th>
+            </tr>
+          </thead>
+          <tbody>
+            {transmissoes.map((t: any) => (
+              <tr>
+                <td style="white-space:nowrap;font-size:12px">
+                  <div><strong>#{t.id}</strong> · {String(t.criado_em || '').slice(0, 16)}</div>
+                  {t.pedidos_ids && (
+                    <div class="muted" style="font-size:11px">
+                      Pedido(s): {t.pedidos_ids.split(',').map((pid: string, idx: number) => (
+                        <>
+                          {idx > 0 && ', '}
+                          <a href={`/pedidos/${pid}`}>#{pid}</a>
+                        </>
+                      ))}
+                    </div>
+                  )}
+                </td>
+                <td style="font-size:12px">
+                  <div><strong>{t.nome_arquivo || 'nfse.xml'}</strong></div>
+                  <div class="muted">
+                    <code>{t.operacao}</code> · {t.qtd_rps} RPS
+                    {Number(t.assinado) === 1 && (
+                      <span class="tag" style="margin-left:4px;background:#dcfce7;color:#166534;font-size:10px">🔐 Assinado</span>
+                    )}
+                  </div>
+                </td>
+                <td style="font-size:11.5px">
+                  <div>{t.ambiente}</div>
+                  <div class="muted">{t.modo_envio}</div>
+                </td>
+                <td>
+                  {t.status === 'AUTORIZADA' ? (
+                    <span class="tag" style="background:#dcfce7;color:#166534;font-weight:700">✓ AUTORIZADA</span>
+                  ) : t.status === 'PROCESSANDO' ? (
+                    <span class="tag f" style="font-weight:700">⏳ PROCESSANDO</span>
+                  ) : t.status === 'CANCELADA' ? (
+                    <span class="tag off">✕ CANCELADA</span>
+                  ) : (
+                    <span class="tag" style="background:#fee2e2;color:#b91c1c;font-weight:700">✕ REJEITADA</span>
+                  )}
+                </td>
+                <td style="font-size:12px">
+                  {t.nfse_numero && <div><strong>NFS-e:</strong> {t.nfse_numero}</div>}
+                  {t.codigo_verificacao && <div class="muted">Cód: <code>{t.codigo_verificacao}</code></div>}
+                  {t.protocolo && <div class="muted">Prot: <code>{t.protocolo}</code></div>}
+                </td>
+                <td style="font-size:12px;max-width:260px">
+                  <div style="line-height:1.35">{t.mensagem || '—'}</div>
+                </td>
+                <td style="white-space:nowrap">
+                  <div class="row" style="gap:4px;flex-wrap:wrap">
+                    {t.tem_xml_envio === 1 && (
+                      <a href={`/api/nfse-xml?transmissao=${t.id}&tipo=envio`} class="btn sec sm" title="Baixar XML enviado">
+                        ⬇️ Envio
+                      </a>
+                    )}
+                    {t.tem_xml_retorno === 1 && (
+                      <a href={`/api/nfse-xml?transmissao=${t.id}&tipo=retorno`} class="btn sec sm" title="Baixar XML de retorno da PBH">
+                        ⬇️ Retorno
+                      </a>
+                    )}
+                    {t.protocolo && t.status === 'PROCESSANDO' && (
+                      <form method="post" style="display:inline">
+                        <input type="hidden" name="_acao" value="consultar_protocolo" />
+                        <input type="hidden" name="protocolo" value={t.protocolo} />
+                        {t.pedido_id && <input type="hidden" name="pedido_id" value={t.pedido_id} />}
+                        <button class="sec sm" title="Consultar status na PBH">🔄 Consultar</button>
+                      </form>
+                    )}
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    )}
+  </div>
+</Layout>
+
+<script is:inline>
+  (function () {
+    var inpFile = document.getElementById('inp-file-xml');
+    var txtXml = document.getElementById('txt-xml-conteudo');
+    var inpNome = document.getElementById('inp-nome-arq-xml');
+    if (inpFile && txtXml) {
+      inpFile.addEventListener('change', function () {
+        var f = inpFile.files && inpFile.files[0];
+        if (!f) return;
+        if (inpNome) inpNome.value = f.name || '';
+        var reader = new FileReader();
+        reader.onload = function () {
+          txtXml.value = String(reader.result || '');
+        };
+        reader.readAsText(f, 'utf-8');
+      });
+    }
+    var chkAll = document.getElementById('chk-todos-lote');
+    if (chkAll) {
+      chkAll.addEventListener('change', function () {
+        var list = document.querySelectorAll('.chk-ped-lote');
+        list.forEach(function (el) {
+          el.checked = chkAll.checked;
+        });
+      });
+    }
+  })();
+</script>

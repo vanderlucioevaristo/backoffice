@@ -160,6 +160,7 @@ const tituloSininho =
               class={`${active === 'pedidos' ? 'on' : ''} ${qtdPedidosNovos > 0 ? 'menu-alert-red' : ''}`.trim()}
               title={qtdPedidosNovos > 0 ? `${qtdPedidosNovos} novo(s) pedido(s) ainda não visto(s)!` : undefined}
             >Pedidos</a>
+            <a href="/nfse" class={active === 'nfse' ? 'on' : ''}>NFS-e BH</a>
             <a href="/notas-entrada" class={active === 'notas' ? 'on' : ''}>Entrada de NF</a>
             <a href="/estoque" class={active === 'estoque' ? 'on' : ''}>Estoque</a>
             {user?.perfil === 'admin' && (

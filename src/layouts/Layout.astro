@@ -36,6 +36,29 @@ const tituloSininho =
         .filter(Boolean)
         .join(' e ') + ' aguardando visualização!'
     : 'Nenhum novo agendamento ou pedido pendente de visualização';
+
+const cadastrosAtivo = [
+  'clientes',
+  'categorias',
+  'produtos',
+  'servicos',
+  'profissionais',
+  'ofertas',
+  'empresas',
+  'usuarios',
+].includes(active);
+
+const movimentacoesAtivo = [
+  'pedidos',
+  'agendamentos',
+  'estoque',
+  'notas',
+  'nfse',
+  'comissoes',
+].includes(active);
+
+const configuracaoAtivo = ['loja-config', 'conta'].includes(active);
+const movimentacoesAlerta = qtdPedidosNovos > 0 || qtdAgendamentosNovos > 0;
 ---
 <!doctype html>
 <html lang="pt-BR">
@@ -113,13 +136,122 @@ const tituloSininho =
         90%  { transform: rotate(-3deg); }
         100% { transform: rotate(0deg); }
       }
-      .top nav a.menu-alert-red {
+      .top nav {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex: 1;
+        flex-wrap: wrap;
+      }
+      .top nav > a,
+      .nav-dd-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 6px 11px;
+        border-radius: 7px;
+        color: #cbd5e1;
+        background: transparent;
+        border: none;
+        font: inherit;
+        font-size: 14.5px;
+        font-weight: 500;
+        cursor: pointer;
+        text-decoration: none;
+        transition: background 0.15s, color 0.15s;
+        white-space: nowrap;
+      }
+      .top nav > a:hover,
+      .nav-dd-btn:hover,
+      .nav-dd.open > .nav-dd-btn {
+        background: rgba(255, 255, 255, 0.1);
+        color: #ffffff;
+        text-decoration: none;
+      }
+      .top nav > a.on,
+      .nav-dd-btn.on {
+        background: rgba(37, 99, 235, 0.28);
+        color: #ffffff;
+        font-weight: 700;
+      }
+      .nav-dd {
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+      }
+      .nav-dd-caret {
+        font-size: 10px;
+        opacity: 0.75;
+        transition: transform 0.15s ease;
+      }
+      .nav-dd.open .nav-dd-caret,
+      .nav-dd:hover .nav-dd-caret {
+        transform: rotate(180deg);
+      }
+      .nav-dd-menu {
+        display: none;
+        position: absolute;
+        top: 100%;
+        left: 0;
+        min-width: 215px;
+        padding: 6px;
+        margin-top: 0;
+        padding-top: 8px;
+        z-index: 140;
+      }
+      .nav-dd-panel {
+        background: #1e293b;
+        border: 1px solid rgba(255, 255, 255, 0.12);
+        border-radius: 10px;
+        padding: 6px;
+        box-shadow: 0 14px 30px rgba(0, 0, 0, 0.35);
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .nav-dd:hover .nav-dd-menu,
+      .nav-dd.open .nav-dd-menu {
+        display: block;
+      }
+      .nav-dd-panel a {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 11px;
+        border-radius: 7px;
+        color: #cbd5e1;
+        font-size: 14px;
+        text-decoration: none;
+        transition: background 0.12s, color 0.12s;
+      }
+      .nav-dd-panel a:hover {
+        background: rgba(255, 255, 255, 0.1);
+        color: #ffffff;
+        text-decoration: none;
+      }
+      .nav-dd-panel a.on {
+        background: rgba(37, 99, 235, 0.32);
+        color: #ffffff;
+        font-weight: 700;
+      }
+      .nav-dd-sep {
+        height: 1px;
+        background: rgba(255, 255, 255, 0.1);
+        margin: 4px 6px;
+      }
+      .top nav .menu-alert-red {
         color: #ff4d4f !important;
         font-weight: 800;
         animation: menuPulseRedText 1.2s ease-in-out infinite;
       }
-      .top nav a.menu-alert-red:hover {
+      .top nav .menu-alert-red:hover {
         color: #ff7875 !important;
+      }
+      .nav-mini-count {
+        font-size: 11px;
+        font-weight: 800;
+        color: #fca5a5;
       }
       @keyframes menuPulseRedText {
         0%, 100% {
@@ -142,39 +274,108 @@ const tituloSininho =
       <>
         <header class="top">
           <strong class="brand">Backoffice</strong>
-          <nav>
+          <nav aria-label="Menu principal">
             <a href="/" class={active === 'home' ? 'on' : ''}>Dashboard</a>
-            <a href="/clientes" class={active === 'clientes' ? 'on' : ''}>Cli-For</a>
-            <a href="/categorias" class={active === 'categorias' ? 'on' : ''}>Categorias</a>
-            <a href="/produtos" class={active === 'produtos' ? 'on' : ''}>Produtos</a>
-            <a href="/servicos" class={active === 'servicos' ? 'on' : ''}>Serviços</a>
-            <a href="/profissionais" class={active === 'profissionais' ? 'on' : ''}>Profissionais</a>
-            <a
-              href="/agendamentos"
-              class={`${active === 'agendamentos' ? 'on' : ''} ${qtdAgendamentosNovos > 0 ? 'menu-alert-red' : ''}`.trim()}
-              title={qtdAgendamentosNovos > 0 ? `${qtdAgendamentosNovos} novo(s) agendamento(s) ainda não visto(s)!` : undefined}
-            >Agenda</a>
-            <a href="/ofertas" class={active === 'ofertas' ? 'on' : ''}>Ofertas</a>
-            <a
-              href="/pedidos"
-              class={`${active === 'pedidos' ? 'on' : ''} ${qtdPedidosNovos > 0 ? 'menu-alert-red' : ''}`.trim()}
-              title={qtdPedidosNovos > 0 ? `${qtdPedidosNovos} novo(s) pedido(s) ainda não visto(s)!` : undefined}
-            >Pedidos</a>
-            <a href="/nfse" class={active === 'nfse' ? 'on' : ''}>NFS-e BH</a>
-            <a href="/notas-entrada" class={active === 'notas' ? 'on' : ''}>Entrada de NF</a>
-            <a href="/estoque" class={active === 'estoque' ? 'on' : ''}>Estoque</a>
-            {user?.perfil === 'admin' && (
-              <a href="/loja-config" class={active === 'loja-config' ? 'on' : ''}>Minha Loja</a>
-            )}
-            {user?.perfil === 'admin' && user?.empresaCodigo === 'vanderltda' && (
-              <a href="/empresas" class={active === 'empresas' ? 'on' : ''}>Empresas</a>
-            )}
-            {user?.empresaCodigo === 'vanderltda' && (
-              <a href="/comissoes" class={active === 'comissoes' ? 'on' : ''}>Comissões</a>
-            )}
-            {user?.perfil === 'admin' && (
-              <a href="/usuarios" class={active === 'usuarios' ? 'on' : ''}>Usuários</a>
-            )}
+
+            <!-- Submenu Cadastros -->
+            <div class="nav-dd">
+              <button
+                type="button"
+                class={`nav-dd-btn ${cadastrosAtivo ? 'on' : ''}`.trim()}
+                aria-haspopup="true"
+                aria-expanded="false"
+              >
+                <span>Cadastros</span>
+                <span class="nav-dd-caret" aria-hidden="true">▼</span>
+              </button>
+              <div class="nav-dd-menu" role="menu">
+                <div class="nav-dd-panel">
+                  <a href="/clientes" class={active === 'clientes' ? 'on' : ''} role="menuitem">Cli-For</a>
+                  <a href="/categorias" class={active === 'categorias' ? 'on' : ''} role="menuitem">Categorias</a>
+                  <a href="/produtos" class={active === 'produtos' ? 'on' : ''} role="menuitem">Produtos</a>
+                  <a href="/servicos" class={active === 'servicos' ? 'on' : ''} role="menuitem">Serviços</a>
+                  <a href="/profissionais" class={active === 'profissionais' ? 'on' : ''} role="menuitem">Profissionais</a>
+                  <a href="/ofertas" class={active === 'ofertas' ? 'on' : ''} role="menuitem">Ofertas</a>
+                  {user?.perfil === 'admin' && (
+                    <>
+                      <div class="nav-dd-sep" role="separator"></div>
+                      {user?.empresaCodigo === 'vanderltda' && (
+                        <a href="/empresas" class={active === 'empresas' ? 'on' : ''} role="menuitem">Empresas</a>
+                      )}
+                      <a href="/usuarios" class={active === 'usuarios' ? 'on' : ''} role="menuitem">Usuários</a>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <!-- Submenu Movimentações -->
+            <div class="nav-dd">
+              <button
+                type="button"
+                class={`nav-dd-btn ${movimentacoesAtivo ? 'on' : ''} ${movimentacoesAlerta ? 'menu-alert-red' : ''}`.trim()}
+                aria-haspopup="true"
+                aria-expanded="false"
+                title={movimentacoesAlerta ? tituloSininho : undefined}
+              >
+                <span>Movimentações</span>
+                <span class="nav-dd-caret" aria-hidden="true">▼</span>
+              </button>
+              <div class="nav-dd-menu" role="menu">
+                <div class="nav-dd-panel">
+                  <a
+                    href="/pedidos"
+                    class={`${active === 'pedidos' ? 'on' : ''} ${qtdPedidosNovos > 0 ? 'menu-alert-red' : ''}`.trim()}
+                    title={qtdPedidosNovos > 0 ? `${qtdPedidosNovos} novo(s) pedido(s) ainda não visto(s)!` : undefined}
+                    role="menuitem"
+                  >
+                    <span>Pedidos</span>
+                    {qtdPedidosNovos > 0 && <span class="nav-mini-count">({qtdPedidosNovos})</span>}
+                  </a>
+                  <a
+                    href="/agendamentos"
+                    class={`${active === 'agendamentos' ? 'on' : ''} ${qtdAgendamentosNovos > 0 ? 'menu-alert-red' : ''}`.trim()}
+                    title={qtdAgendamentosNovos > 0 ? `${qtdAgendamentosNovos} novo(s) agendamento(s) ainda não visto(s)!` : undefined}
+                    role="menuitem"
+                  >
+                    <span>Agenda</span>
+                    {qtdAgendamentosNovos > 0 && <span class="nav-mini-count">({qtdAgendamentosNovos})</span>}
+                  </a>
+                  <a href="/estoque" class={active === 'estoque' ? 'on' : ''} role="menuitem">Estoque</a>
+                  <div class="nav-dd-sep" role="separator"></div>
+                  <a href="/notas-entrada" class={active === 'notas' ? 'on' : ''} role="menuitem">Notas Fiscais (Entrada)</a>
+                  <a href="/nfse" class={active === 'nfse' ? 'on' : ''} role="menuitem">NFS-e BH</a>
+                  {user?.empresaCodigo === 'vanderltda' && (
+                    <>
+                      <div class="nav-dd-sep" role="separator"></div>
+                      <a href="/comissoes" class={active === 'comissoes' ? 'on' : ''} role="menuitem">Comissões</a>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            <!-- Submenu Configuração -->
+            <div class="nav-dd">
+              <button
+                type="button"
+                class={`nav-dd-btn ${configuracaoAtivo ? 'on' : ''}`.trim()}
+                aria-haspopup="true"
+                aria-expanded="false"
+              >
+                <span>Configuração</span>
+                <span class="nav-dd-caret" aria-hidden="true">▼</span>
+              </button>
+              <div class="nav-dd-menu" role="menu">
+                <div class="nav-dd-panel">
+                  {user?.perfil === 'admin' && (
+                    <a href="/loja-config" class={active === 'loja-config' ? 'on' : ''} role="menuitem">Minha Loja</a>
+                  )}
+                  <a href="/conta" class={active === 'conta' ? 'on' : ''} role="menuitem">Minha Conta</a>
+                </div>
+              </div>
+            </div>
+
             {user?.perfil === 'admin' && (
               <a href="/api-docs" class={active === 'swagger' ? 'on' : ''}>Swagger</a>
             )}
@@ -233,6 +434,33 @@ const tituloSininho =
               window.addEventListener(ev, resetIdleTimer, { passive: true });
             });
             resetIdleTimer();
+
+            // Controle de clique/toque e acessibilidade dos submenus da barra superior
+            const dropdowns = Array.from(document.querySelectorAll('.nav-dd'));
+            function closeAll(except) {
+              dropdowns.forEach((dd) => {
+                if (dd !== except) {
+                  dd.classList.remove('open');
+                  const b = dd.querySelector('.nav-dd-btn');
+                  if (b) b.setAttribute('aria-expanded', 'false');
+                }
+              });
+            }
+            dropdowns.forEach((dd) => {
+              const btn = dd.querySelector('.nav-dd-btn');
+              if (!btn) return;
+              btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                const isOpen = dd.classList.contains('open');
+                closeAll(dd);
+                dd.classList.toggle('open', !isOpen);
+                btn.setAttribute('aria-expanded', String(!isOpen));
+              });
+            });
+            document.addEventListener('click', () => closeAll(null));
+            document.addEventListener('keydown', (e) => {
+              if (e.key === 'Escape') closeAll(null);
+            });
           })();
         </script>
       </>

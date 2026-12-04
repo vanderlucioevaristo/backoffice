@@ -180,6 +180,7 @@ const { results: meusAgendamentos } = await db()
   .prepare(
     `SELECT a.id, a.data, a.hora_inicio, a.hora_fim, a.duracao_minutos, a.preco, a.status,
             a.observacoes, a.campos_personalizados,
+            a.nfse_status, a.nfse_numero, a.nfse_codigo_verificacao, a.nfse_link,
             s.nome AS servico_nome,
             pr.nome AS profissional_nome
        FROM agendamentos a
@@ -575,6 +576,20 @@ function formatDataBr(ymd: string): string {
                     {m.status === 'CONFIRMADO' && <span class="tag ok">Confirmado</span>}
                     {m.status === 'CONCLUIDO' && <span class="tag ok">Concluído</span>}
                     {m.status === 'CANCELADO' && <span class="tag err">Cancelado</span>}
+                    {m.status === 'CONCLUIDO' && m.nfse_numero && m.nfse_status !== 'CANCELADA' && (
+                      <div style="margin-top:4px">
+                        <a
+                          href={m.nfse_link || 'https://bhissdigital.pbh.gov.br/nfse/pages/consultaNFS-e_cidadao.jsf'}
+                          target="_blank"
+                          rel="noopener"
+                          class="tag"
+                          style="background:#f0fdfa;color:#0f766e;font-weight:700;text-decoration:none;font-size:11px"
+                          title={m.nfse_codigo_verificacao ? `Cód. Verificação: ${m.nfse_codigo_verificacao}` : 'Consultar NFS-e BH'}
+                        >
+                          🏛️ NFS-e #{m.nfse_numero} ↗
+                        </a>
+                      </div>
+                    )}
                   </td>
                   <td class="num">
                     {(m.status === 'AGENDADO' || m.status === 'CONFIRMADO') && (

@@ -2,12 +2,20 @@
 import Layout from '../../layouts/Layout.astro';
 import { db } from '../../lib/auth';
 import { DIAS_SEMANA_LABELS, parseAgendaCamposValores } from '../../lib/empresa-service';
-import { formatDoc, formatMoney, str } from '../../lib/validate';
+import {
+  emitirNfseAgendamentoBeloHorizonte,
+  consultarStatusNfseBeloHorizonte,
+  cancelarNfseBeloHorizonte,
+  montarDiscriminacaoAgendamentoNfse,
+  ENDPOINTS_PBH_BHISS,
+} from '../../lib/nfse-bh';
+import { formatDoc, formatMoney, parseNum, str } from '../../lib/validate';
 
 const u = Astro.locals.user!;
 
 let ok = '';
 let erro = '';
+let abrirNfseId = Number(Astro.url.searchParams.get('emitir_nfse')) || 0;
 
 if (Astro.request.method === 'POST') {
   const f = await Astro.request.formData();
@@ -40,7 +48,93 @@ if (Astro.request.method === 'POST') {
         .prepare('UPDATE agendamentos SET status = ?, visto_admin = 1 WHERE id = ? AND empresa_id = ?')
         .bind(novoStatus, id, u.empresaId)
         .run();
-      ok = `Agendamento #${id} atualizado para ${novoStatus}.`;
+      if (novoStatus === 'CONCLUIDO') {
+        abrirNfseId = id;
+        ok = `Agendamento #${id} marcado como CONCLUÍDO! A opção de emissão de NFS-e (Belo Horizonte) foi liberada abaixo.`;
+      } else {
+        ok = `Agendamento #${id} atualizado para ${novoStatus}.`;
+      }
+    }
+  } else if (acao === 'emitir_nfse_agendamento') {
+    const agId = Number(f.get('agendamento_id')) || 0;
+    abrirNfseId = agId;
+    const discriminacaoCustom = str(f, 'nfse_discriminacao', 1900);
+    const itemListaCustom = str(f, 'nfse_item_lista', 15);
+    const codTribCustom = str(f, 'nfse_codigo_tributacao', 20);
+    const aliqCustom = parseNum(f.get('nfse_aliquota_iss'), -1);
+    const valServCustom = parseNum(f.get('nfse_valor_servicos'), 0);
+    try {
+      const resNfse = await emitirNfseAgendamentoBeloHorizonte(db(), {
+        empresaId: u.empresaId,
+        agendamentoId: agId,
+        discriminacaoCustom: discriminacaoCustom || undefined,
+        itemListaServicoCustom: itemListaCustom || undefined,
+        codigoTributacaoCustom: codTribCustom || undefined,
+        aliquotaIssCustom: aliqCustom >= 0 ? aliqCustom : undefined,
+        valorServicosCustom: valServCustom > 0 ? valServCustom : undefined,
+      });
+      if (resNfse.ok) {
+        ok = resNfse.mensagem;
+      } else {
+        erro = resNfse.mensagem || 'Não foi possível emitir a NFS-e de Belo Horizonte.';
+      }
+    } catch (e: any) {
+      erro = e?.message || 'Erro ao emitir NFS-e para este serviço.';
+    }
+  } else if (acao === 'consultar_nfse_agendamento') {
+    const agId = Number(f.get('agendamento_id')) || 0;
+    abrirNfseId = agId;
+    try {
+      const resCons = await consultarStatusNfseBeloHorizonte(db(), {
+        empresaId: u.empresaId,
+        agendamentoId: agId,
+      });
+      if (resCons.ok) ok = resCons.mensagem;
+      else erro = resCons.mensagem;
+    } catch (e: any) {
+      erro = e?.message || 'Erro ao consultar status da NFS-e na PBH.';
+    }
+  } else if (acao === 'cancelar_nfse_agendamento') {
+    const agId = Number(f.get('agendamento_id')) || 0;
+    abrirNfseId = agId;
+    const justif = str(f, 'nfse_justificativa_cancelamento', 240);
+    const codCancRaw = String(f.get('nfse_codigo_cancelamento') || '2');
+    const codCanc = (['1', '2', '4'].includes(codCancRaw) ? codCancRaw : '2') as '1' | '2' | '4';
+    try {
+      const resCanc = await cancelarNfseBeloHorizonte(db(), {
+        empresaId: u.empresaId,
+        agendamentoId: agId,
+        justificativa: justif || undefined,
+        codigoCancelamento: codCanc,
+      });
+      if (resCanc.ok) ok = resCanc.mensagem;
+      else erro = resCanc.mensagem;
+    } catch (e: any) {
+      erro = e?.message || 'Erro ao cancelar NFS-e na PBH.';
+    }
+  } else if (acao === 'registrar_nfse_manual_agendamento') {
+    const agId = Number(f.get('agendamento_id')) || 0;
+    abrirNfseId = agId;
+    const numManual = str(f, 'nfse_numero_manual', 40);
+    const codVerManual = str(f, 'nfse_cod_verificacao_manual', 40);
+    const linkManual = str(f, 'nfse_link_manual', 300) || ENDPOINTS_PBH_BHISS.PORTAL_CONSULTA;
+    if (!numManual) {
+      erro = 'Informe o número oficial da NFS-e emitida no portal BHISS.';
+    } else {
+      await db()
+        .prepare(
+          `UPDATE agendamentos
+              SET nfse_status = 'AUTORIZADA',
+                  nfse_numero = ?,
+                  nfse_codigo_verificacao = COALESCE(NULLIF(?, ''), nfse_codigo_verificacao),
+                  nfse_link = ?,
+                  nfse_mensagem = 'NFS-e nº ' || ? || ' registrada manualmente a partir do portal BHISS Digital (PBH).',
+                  nfse_emitida_em = COALESCE(nfse_emitida_em, datetime('now'))
+            WHERE id = ? AND empresa_id = ? AND status = 'CONCLUIDO'`,
+        )
+        .bind(numManual, codVerManual, linkManual, numManual, agId, u.empresaId)
+        .run();
+      ok = `NFS-e nº ${numManual} registrada com sucesso no agendamento #${agId}!`;
     }
   }
 }
@@ -52,18 +146,19 @@ const emp = await db()
             COALESCE(NULLIF(agenda_menu_texto, ''), 'Agenda') AS agenda_menu_texto,
             COALESCE(agenda_inicio, '08:00') AS agenda_inicio,
             COALESCE(agenda_fim, '18:00') AS agenda_fim,
-            COALESCE(agenda_dias_semana, '1,2,3,4,5') AS agenda_dias_semana
+            COALESCE(agenda_dias_semana, '1,2,3,4,5') AS agenda_dias_semana,
+            COALESCE(nfse_bh_ativo, 0) AS nfse_bh_ativo,
+            COALESCE(NULLIF(nfse_bh_ambiente, ''), 'HOMOLOGACAO') AS nfse_bh_ambiente,
+            COALESCE(NULLIF(nfse_bh_modo_envio, ''), 'HOMOLOGACAO_SIMULADA') AS nfse_bh_modo_envio,
+            COALESCE(NULLIF(nfse_bh_item_lista_servico, ''), '14.01') AS nfse_bh_item_lista_servico,
+            COALESCE(NULLIF(nfse_bh_codigo_tributacao, ''), '140100188') AS nfse_bh_codigo_tributacao,
+            COALESCE(nfse_bh_aliquota_iss, 2.0) AS nfse_bh_aliquota_iss,
+            COALESCE(NULLIF(nfse_bh_serie_rps, ''), 'RPS') AS nfse_bh_serie_rps,
+            COALESCE(nfse_bh_proximo_rps, 1) AS nfse_bh_proximo_rps
        FROM empresas WHERE id = ?`,
   )
   .bind(u.empresaId)
-  .first<{
-    codigo: string;
-    agenda_ativa: number;
-    agenda_menu_texto: string;
-    agenda_inicio: string;
-    agenda_fim: string;
-    agenda_dias_semana: string;
-  }>();
+  .first<any>();
 
 const diasAtivosResumo = DIAS_SEMANA_LABELS.filter((d) =>
   String(emp?.agenda_dias_semana ?? '1,2,3,4,5')
@@ -86,7 +181,12 @@ const { results: profissionaisLista } = await db()
 let sql = `
   SELECT a.id, a.data, a.hora_inicio, a.hora_fim, a.duracao_minutos, a.preco,
          a.observacoes, a.campos_personalizados, a.status, a.visto_admin, a.criado_em,
-         s.nome AS servico_nome,
+         a.nfse_status, a.nfse_rps_numero, a.nfse_rps_serie, a.nfse_numero,
+         a.nfse_codigo_verificacao, a.nfse_protocolo, a.nfse_link, a.nfse_mensagem,
+         a.nfse_emitida_em,
+         CASE WHEN a.nfse_xml_envio IS NOT NULL AND a.nfse_xml_envio != '' THEN 1 ELSE 0 END AS tem_xml_envio,
+         CASE WHEN a.nfse_xml_retorno IS NOT NULL AND a.nfse_xml_retorno != '' THEN 1 ELSE 0 END AS tem_xml_retorno,
+         s.nome AS servico_nome, s.descricao AS servico_descricao,
          pr.nome AS profissional_nome,
          p.nome AS cliente_nome, p.documento AS cliente_doc, p.celular AS cliente_celular, p.telefone AS cliente_telefone, p.email AS cliente_email
     FROM agendamentos a
@@ -124,7 +224,7 @@ function formatDataBr(ymd: string): string {
 }
 ---
 <Layout title="Agenda de Serviços" active="agendamentos">
-  <div class="row">
+  <div class="row" style="flex-wrap:wrap;gap:8px">
     <h1>📅 Agenda de Serviços</h1>
     <span class="spacer"></span>
     <form method="post" style="display:inline">
@@ -133,8 +233,9 @@ function formatDataBr(ymd: string): string {
         {emp?.agenda_ativa ? '👁️ Ocultar Menu Agenda na Loja' : '🚀 Exibir Menu Agenda na Loja'}
       </button>
     </form>
-    <a class="btn sec" href="/profissionais">👩‍⚕️ Cadastrar Profissionais ({profissionaisLista.length})</a>
-    <a class="btn sec" href="/servicos">🛠️ Cadastrar Serviços e Tempos</a>
+    <a class="btn sec" href="/nfse">🏛️ Central de Transmissão NFS-e</a>
+    <a class="btn sec" href="/profissionais">👩‍⚕️ Profissionais ({profissionaisLista.length})</a>
+    <a class="btn sec" href="/servicos">🛠️ Serviços e Tempos</a>
     <a class="btn sec" href={`/loja/${emp?.codigo}/agenda`} target="_blank">Abrir Agenda na Loja ↗</a>
   </div>
 
@@ -209,7 +310,13 @@ function formatDataBr(ymd: string): string {
   </div>
 
   <div class="card">
-    <h2>Agendamentos Registrados ({agendamentos.length})</h2>
+    <div class="row" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">
+      <h2 style="margin:0">Agendamentos Registrados ({agendamentos.length})</h2>
+      <span class="spacer"></span>
+      <span class="muted" style="font-size:12px">
+        💡 Assim que um serviço for marcado como <strong>Concluído</strong>, a opção de emissão de <strong>NFS-e (Belo Horizonte)</strong> aparece automaticamente no item.
+      </span>
+    </div>
     {agendamentos.length === 0 ? (
       <p class="muted">Nenhum agendamento encontrado para os filtros selecionados.</p>
     ) : (
@@ -221,83 +328,325 @@ function formatDataBr(ymd: string): string {
             <th>Profissional</th>
             <th>Cliente</th>
             <th class="num">Valor</th>
-            <th>Status</th>
+            <th>Status / NFS-e</th>
             <th class="num">Ações</th>
           </tr>
         </thead>
         <tbody>
-          {agendamentos.map((a) => (
-            <tr style={a.visto_admin === 0 && a.status !== 'CANCELADO' ? 'background:#fffbeb' : ''}>
-              <td>
-                <strong>{formatDataBr(a.data)}</strong>
-                <div style="font-size:13px;font-weight:700;color:#2563eb">
-                  🕒 {a.hora_inicio} às {a.hora_fim}
-                </div>
-                {a.visto_admin === 0 && a.status !== 'CANCELADO' && (
-                  <span class="tag warn" style="margin-top:3px;display:inline-block">🔔 NOVO</span>
+          {agendamentos.map((a) => {
+            const concluido = a.status === 'CONCLUIDO';
+            const painelAberto = concluido && abrirNfseId === a.id;
+            const discriminacaoPadrao = montarDiscriminacaoAgendamentoNfse(a);
+            const valorBase = Math.max(0.01, Number(a.preco || 0));
+            return (
+              <>
+                <tr
+                  id={`ag-${a.id}`}
+                  style={a.visto_admin === 0 && a.status !== 'CANCELADO' ? 'background:#fffbeb' : ''}
+                >
+                  <td>
+                    <strong>{formatDataBr(a.data)}</strong>
+                    <div style="font-size:13px;font-weight:700;color:#2563eb">
+                      🕒 {a.hora_inicio} às {a.hora_fim}
+                    </div>
+                    <div class="muted" style="font-size:11px">Agendamento #{a.id}</div>
+                    {a.visto_admin === 0 && a.status !== 'CANCELADO' && (
+                      <span class="tag warn" style="margin-top:3px;display:inline-block">🔔 NOVO</span>
+                    )}
+                  </td>
+                  <td>
+                    <strong>{a.servico_nome}</strong>
+                    <div class="muted" style="font-size:12px">Duração: {a.duracao_minutos} min</div>
+                    {parseAgendaCamposValores(a.campos_personalizados).length > 0 && (
+                      <div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">
+                        {parseAgendaCamposValores(a.campos_personalizados).map((cp) => (
+                          <span class="tag" style="background:#f0fdfa;color:#0f766e;font-size:11.5px">
+                            <strong>{cp.label}:</strong> {cp.valor}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {a.observacoes && <div class="muted" style="font-size:12px;margin-top:2px">Obs: {a.observacoes}</div>}
+                  </td>
+                  <td>
+                    {a.profissional_nome ? (
+                      <span class="tag" style="background:#e0f2fe;color:#0369a1;font-weight:700">👩‍⚕️ {a.profissional_nome}</span>
+                    ) : (
+                      <span class="muted">—</span>
+                    )}
+                  </td>
+                  <td>
+                    <strong>{a.cliente_nome}</strong>
+                    {a.cliente_doc && <div class="muted" style="font-size:12px">{formatDoc(a.cliente_doc)}</div>}
+                    {(a.cliente_celular || a.cliente_telefone) && (
+                      <div class="muted" style="font-size:12px">📞 {a.cliente_celular || a.cliente_telefone}</div>
+                    )}
+                  </td>
+                  <td class="num">{formatMoney(a.preco)}</td>
+                  <td>
+                    <div>
+                      {a.status === 'AGENDADO' && <span class="tag warn">Agendado</span>}
+                      {a.status === 'CONFIRMADO' && <span class="tag ok">Confirmado</span>}
+                      {a.status === 'CONCLUIDO' && <span class="tag ok">✓ Concluído</span>}
+                      {a.status === 'CANCELADO' && <span class="tag err">Cancelado</span>}
+                    </div>
+                    {concluido && a.nfse_status === 'AUTORIZADA' && (
+                      <div style="margin-top:4px">
+                        <span class="tag" style="background:#f0fdfa;color:#0f766e;font-size:11px;font-weight:800">
+                          🏛️ NFS-e #{a.nfse_numero}
+                        </span>
+                      </div>
+                    )}
+                    {concluido && a.nfse_status === 'PROCESSANDO' && (
+                      <div style="margin-top:4px">
+                        <span class="tag f" style="font-size:11px;font-weight:700">⏳ NFS-e Processando</span>
+                      </div>
+                    )}
+                    {concluido && a.nfse_status === 'REJEITADA' && (
+                      <div style="margin-top:4px">
+                        <span class="tag err" style="font-size:11px;font-weight:700">✕ NFS-e Rejeitada</span>
+                      </div>
+                    )}
+                    {concluido && a.nfse_status === 'CANCELADA' && (
+                      <div style="margin-top:4px">
+                        <span class="tag off" style="font-size:11px">✕ NFS-e Cancelada</span>
+                      </div>
+                    )}
+                  </td>
+                  <td class="num">
+                    <div class="row" style="justify-content:flex-end;gap:4px;flex-wrap:wrap">
+                      <form method="post" class="row" style="justify-content:flex-end;gap:4px;margin:0">
+                        <input type="hidden" name="_acao" value="status" />
+                        <input type="hidden" name="id" value={a.id} />
+                        {a.status === 'AGENDADO' && (
+                          <button name="status" value="CONFIRMADO" class="sm">Confirmar</button>
+                        )}
+                        {(a.status === 'AGENDADO' || a.status === 'CONFIRMADO') && (
+                          <button name="status" value="CONCLUIDO" class="sm sec">✓ Concluir</button>
+                        )}
+                        {a.status !== 'CANCELADO' && !a.nfse_numero && (
+                          <button
+                            name="status"
+                            value="CANCELADO"
+                            class="sm danger"
+                            onclick="return confirm('Cancelar este agendamento e liberar o horário na loja?')"
+                          >
+                            Cancelar
+                          </button>
+                        )}
+                      </form>
+                      {concluido && (
+                        <button
+                          type="button"
+                          class="sm btn-toggle-nfse"
+                          data-target={`nfse-row-${a.id}`}
+                          style="background:#0f766e;border-color:#0f766e;color:#fff;font-weight:700"
+                        >
+                          {a.nfse_numero ? '🏛️ Ver NFS-e' : '🧾 Emitir NFS-e'}
+                        </button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+
+                {concluido && (
+                  <tr
+                    id={`nfse-row-${a.id}`}
+                    style={painelAberto ? 'background:#f0fdfa' : 'display:none;background:#f0fdfa'}
+                  >
+                    <td colspan="7" style="padding:14px 16px;border-left:4px solid #0f766e">
+                      <div class="row" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">
+                        <div>
+                          <strong style="color:#0f766e;font-size:14.5px">
+                            🏛️ Emissão de NFS-e — Prefeitura de Belo Horizonte (BHISS Digital) · Agendamento #{a.id}
+                          </strong>
+                          <div class="muted" style="font-size:12px">
+                            Tomador: <strong>{a.cliente_nome}</strong>{a.cliente_doc ? ` (${formatDoc(a.cliente_doc)})` : ''} · Serviço: <strong>{a.servico_nome}</strong>
+                          </div>
+                        </div>
+                        <span class="spacer"></span>
+                        <span class="muted" style="font-size:11.5px">
+                          Ambiente: <strong>{emp?.nfse_bh_ambiente || 'HOMOLOGACAO'}</strong> ·
+                          Canal: <strong>{emp?.nfse_bh_modo_envio || 'HOMOLOGACAO_SIMULADA'}</strong> ·
+                          Próx. RPS: <strong>{emp?.nfse_bh_proximo_rps ?? 1}/{emp?.nfse_bh_serie_rps || 'RPS'}</strong>
+                        </span>
+                      </div>
+
+                      {a.nfse_mensagem && (
+                        <div
+                          class={`msg ${a.nfse_status === 'REJEITADA' ? 'err' : 'ok'}`}
+                          style="margin-bottom:10px;font-size:12.5px"
+                        >
+                          {a.nfse_mensagem}
+                        </div>
+                      )}
+
+                      {(a.nfse_numero || a.nfse_rps_numero) && (
+                        <div style="padding:10px 12px;background:#ffffff;border:1px solid #99f6e4;border-radius:8px;margin-bottom:10px;font-size:12.5px">
+                          <div class="row" style="gap:16px;flex-wrap:wrap">
+                            {a.nfse_numero && (
+                              <div><strong>Nº NFS-e PBH:</strong> <span style="color:#0f766e;font-weight:800">{a.nfse_numero}</span></div>
+                            )}
+                            {a.nfse_codigo_verificacao && (
+                              <div><strong>Cód. Verificação:</strong> <code>{a.nfse_codigo_verificacao}</code></div>
+                            )}
+                            {a.nfse_rps_numero && (
+                              <div><strong>RPS:</strong> {a.nfse_rps_numero} / {a.nfse_rps_serie || 'RPS'}</div>
+                            )}
+                            {a.nfse_protocolo && (
+                              <div><strong>Protocolo:</strong> <code>{a.nfse_protocolo}</code></div>
+                            )}
+                            {a.nfse_emitida_em && <div class="muted">Emitida em: {a.nfse_emitida_em}</div>}
+                          </div>
+                          <div class="row" style="gap:6px;margin-top:8px;flex-wrap:wrap">
+                            {a.nfse_link && (
+                              <a href={a.nfse_link} target="_blank" rel="noopener" class="btn sm" style="background:#0f766e;border-color:#0f766e">
+                                🏛️ Consultar no Portal BHISS ↗
+                              </a>
+                            )}
+                            {a.tem_xml_envio === 1 && (
+                              <a href={`/api/nfse-xml?agendamento=${a.id}&tipo=envio`} class="btn sec sm">
+                                ⬇️ Baixar XML Envio
+                              </a>
+                            )}
+                            {a.tem_xml_retorno === 1 && (
+                              <a href={`/api/nfse-xml?agendamento=${a.id}&tipo=retorno`} class="btn sec sm">
+                                ⬇️ Baixar XML Retorno
+                              </a>
+                            )}
+                            <form method="post" style="display:inline;margin:0">
+                              <input type="hidden" name="_acao" value="consultar_nfse_agendamento" />
+                              <input type="hidden" name="agendamento_id" value={a.id} />
+                              <button class="sec sm">🔄 Consultar Status PBH</button>
+                            </form>
+                          </div>
+                        </div>
+                      )}
+
+                      <form method="post" class="grid" style="background:#ffffff;padding:12px;border:1px solid #cbd5e1;border-radius:8px">
+                        <input type="hidden" name="_acao" value="emitir_nfse_agendamento" />
+                        <input type="hidden" name="agendamento_id" value={a.id} />
+
+                        <div class="c3">
+                          <label>Valor do Serviço (R$)</label>
+                          <input
+                            name="nfse_valor_servicos"
+                            type="number"
+                            step="0.01"
+                            min="0.01"
+                            value={valorBase.toFixed(2)}
+                          />
+                        </div>
+                        <div class="c3">
+                          <label>Item Lista Serviço (LC 116)</label>
+                          <input name="nfse_item_lista" value={emp?.nfse_bh_item_lista_servico || '14.01'} />
+                        </div>
+                        <div class="c3">
+                          <label>Cód. Tributação BH (9 díg.)</label>
+                          <input name="nfse_codigo_tributacao" value={emp?.nfse_bh_codigo_tributacao || '140100188'} />
+                        </div>
+                        <div class="c3">
+                          <label>Alíquota ISS (%)</label>
+                          <input
+                            name="nfse_aliquota_iss"
+                            type="number"
+                            step="0.01"
+                            min="0"
+                            max="10"
+                            value={Number(emp?.nfse_bh_aliquota_iss ?? 2.0).toFixed(2)}
+                          />
+                        </div>
+
+                        <div class="c12">
+                          <label>Discriminação do Serviço na NFS-e</label>
+                          <textarea name="nfse_discriminacao" rows="3" style="font-size:12.5px">{discriminacaoPadrao}</textarea>
+                        </div>
+
+                        <div class="c12 row" style="gap:8px;flex-wrap:wrap;align-items:center">
+                          <button style="background:#0f766e;border-color:#0f766e;font-weight:700">
+                            🏛️ {a.nfse_numero ? 'Reemitir / Gerar Novo RPS (PBH)' : 'Emitir e Transmitir NFS-e Belo Horizonte'}
+                          </button>
+                          <a class="btn sec sm" href="/nfse">📤 Central de Transmissão</a>
+                          {u.perfil === 'admin' && (
+                            <a class="btn sec sm" href="/loja-config">⚙️ Configurar Certificado / ISS</a>
+                          )}
+                        </div>
+                      </form>
+
+                      {(a.nfse_numero || a.nfse_protocolo) && a.nfse_status !== 'CANCELADA' && (
+                        <details style="margin-top:8px">
+                          <summary style="cursor:pointer;font-size:12px;font-weight:700;color:#b91c1c">
+                            ✕ Cancelar NFS-e na Prefeitura de Belo Horizonte
+                          </summary>
+                          <form method="post" class="grid" style="margin-top:8px;background:#fff;padding:10px;border:1px solid #fecaca;border-radius:8px">
+                            <input type="hidden" name="_acao" value="cancelar_nfse_agendamento" />
+                            <input type="hidden" name="agendamento_id" value={a.id} />
+                            <div class="c3">
+                              <label>Código PBH</label>
+                              <select name="nfse_codigo_cancelamento">
+                                <option value="2">2 — Serviço não prestado</option>
+                                <option value="1">1 — Erro na emissão</option>
+                                <option value="4">4 — Duplicidade</option>
+                              </select>
+                            </div>
+                            <div class="c7">
+                              <label>Justificativa</label>
+                              <input name="nfse_justificativa_cancelamento" placeholder="Motivo do cancelamento" />
+                            </div>
+                            <div class="c2" style="display:flex;align-items:flex-end">
+                              <button class="sec sm" style="width:100%;border-color:#dc2626;color:#dc2626;font-weight:700">
+                                Cancelar Nota
+                              </button>
+                            </div>
+                          </form>
+                        </details>
+                      )}
+
+                      <details style="margin-top:8px">
+                        <summary style="cursor:pointer;font-size:12px;font-weight:700;color:#475569">
+                          ✍️ Registrar número oficial de NFS-e emitida manualmente no portal BHISS
+                        </summary>
+                        <form method="post" class="grid" style="margin-top:8px;background:#fff;padding:10px;border:1px solid #cbd5e1;border-radius:8px">
+                          <input type="hidden" name="_acao" value="registrar_nfse_manual_agendamento" />
+                          <input type="hidden" name="agendamento_id" value={a.id} />
+                          <div class="c3">
+                            <label>Nº Oficial NFS-e PBH *</label>
+                            <input name="nfse_numero_manual" value={a.nfse_numero ?? ''} placeholder="Ex: 202600000000123" required />
+                          </div>
+                          <div class="c3">
+                            <label>Cód. Verificação</label>
+                            <input name="nfse_cod_verificacao_manual" value={a.nfse_codigo_verificacao ?? ''} placeholder="Ex: AB12CD34" />
+                          </div>
+                          <div class="c4">
+                            <label>Link de Consulta / DANFSE</label>
+                            <input name="nfse_link_manual" value={a.nfse_link ?? ENDPOINTS_PBH_BHISS.PORTAL_CONSULTA} />
+                          </div>
+                          <div class="c2" style="display:flex;align-items:flex-end">
+                            <button class="sec sm" style="width:100%">Salvar Nº</button>
+                          </div>
+                        </form>
+                      </details>
+                    </td>
+                  </tr>
                 )}
-              </td>
-              <td>
-                <strong>{a.servico_nome}</strong>
-                <div class="muted" style="font-size:12px">Duração: {a.duracao_minutos} min</div>
-                {parseAgendaCamposValores(a.campos_personalizados).length > 0 && (
-                  <div style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">
-                    {parseAgendaCamposValores(a.campos_personalizados).map((cp) => (
-                      <span class="tag" style="background:#f0fdfa;color:#0f766e;font-size:11.5px">
-                        <strong>{cp.label}:</strong> {cp.valor}
-                      </span>
-                    ))}
-                  </div>
-                )}
-                {a.observacoes && <div class="muted" style="font-size:12px;margin-top:2px">Obs: {a.observacoes}</div>}
-              </td>
-              <td>
-                {a.profissional_nome ? (
-                  <span class="tag" style="background:#e0f2fe;color:#0369a1;font-weight:700">👩‍⚕️ {a.profissional_nome}</span>
-                ) : (
-                  <span class="muted">—</span>
-                )}
-              </td>
-              <td>
-                <strong>{a.cliente_nome}</strong>
-                {a.cliente_doc && <div class="muted" style="font-size:12px">{formatDoc(a.cliente_doc)}</div>}
-                {(a.cliente_celular || a.cliente_telefone) && (
-                  <div class="muted" style="font-size:12px">📞 {a.cliente_celular || a.cliente_telefone}</div>
-                )}
-              </td>
-              <td class="num">{formatMoney(a.preco)}</td>
-              <td>
-                {a.status === 'AGENDADO' && <span class="tag warn">Agendado</span>}
-                {a.status === 'CONFIRMADO' && <span class="tag ok">Confirmado</span>}
-                {a.status === 'CONCLUIDO' && <span class="tag ok">Concluído</span>}
-                {a.status === 'CANCELADO' && <span class="tag err">Cancelado</span>}
-              </td>
-              <td class="num">
-                <form method="post" class="row" style="justify-content:flex-end;gap:4px">
-                  <input type="hidden" name="_acao" value="status" />
-                  <input type="hidden" name="id" value={a.id} />
-                  {a.status === 'AGENDADO' && (
-                    <button name="status" value="CONFIRMADO" class="sm">Confirmar</button>
-                  )}
-                  {(a.status === 'AGENDADO' || a.status === 'CONFIRMADO') && (
-                    <button name="status" value="CONCLUIDO" class="sm sec">Concluir</button>
-                  )}
-                  {a.status !== 'CANCELADO' && (
-                    <button
-                      name="status"
-                      value="CANCELADO"
-                      class="sm danger"
-                      onclick="return confirm('Cancelar este agendamento e liberar o horário na loja?')"
-                    >
-                      Cancelar
-                    </button>
-                  )}
-                </form>
-              </td>
-            </tr>
-          ))}
+              </>
+            );
+          })}
         </tbody>
       </table>
     )}
   </div>
 </Layout>
+
+<script is:inline>
+  (function () {
+    document.querySelectorAll('.btn-toggle-nfse').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var id = btn.getAttribute('data-target');
+        var row = id ? document.getElementById(id) : null;
+        if (!row) return;
+        row.style.display = row.style.display === 'none' ? 'table-row' : 'none';
+      });
+    });
+  })();
+</script>

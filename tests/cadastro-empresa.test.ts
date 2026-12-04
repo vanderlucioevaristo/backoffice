@@ -50,11 +50,10 @@ import {
 import {
   COD_IBGE_BELO_HORIZONTE,
   gerarXmlAbrasfBhiss,
-  gerarXmlLoteRpsBhiss,
   decodificarRetornoSoapBhiss,
-  emitirNfseBeloHorizonte,
+  emitirNfseAgendamentoBeloHorizonte,
   transmitirArquivoXmlNfse,
-  transmitirLotePedidosNfse,
+  transmitirLoteAgendamentosNfse,
   consultarStatusNfseBeloHorizonte,
   cancelarNfseBeloHorizonte,
 } from '../src/lib/nfse-bh.ts';
@@ -1072,7 +1071,7 @@ describe('Cadastro de Empresa com Usuário (Banco Temporário Isolado)', () => {
     assert.equal(relCom.detalhado.length, 1);
     assert.equal(relCom.detalhado[0].valorComissao, 15);
 
-    // Verifica emissão de NFS-e Belo Horizonte (BHISS Digital / ABRASF 1.00) usando os dados do pedido e fase emissao_nota
+    // Verifica emissão de NFS-e Belo Horizonte (BHISS Digital / ABRASF 1.00) nos itens da Agenda (somente quando CONCLUIDO)
     await ctx.d1
       .prepare(
         `UPDATE empresas
@@ -1089,28 +1088,34 @@ describe('Cadastro de Empresa com Usuário (Banco Temporário Isolado)', () => {
       .bind(empCom.empresaId!)
       .run();
 
-    const prodNf = await ctx.d1
+    const srvNf = await criarServico(ctx.d1, empCom.empresaId!, {
+      nome: 'Banho e Tosa Especializado',
+      duracaoMinutos: 60,
+      preco: 250.0,
+    });
+
+    const agNf = await ctx.d1
       .prepare(
-        `INSERT INTO produtos (empresa_id, codigo, nome, preco_venda, estoque_atual, ativo)
-         VALUES (?, 'SRV-01', 'Manutenção Técnica Especializada', 250.00, 10, 1) RETURNING id`,
+        `INSERT INTO agendamentos (empresa_id, parceiro_id, servico_id, data, hora_inicio, hora_fim, duracao_minutos, preco, status)
+         VALUES (?, ?, ?, '2026-12-03', '10:00', '11:00', 60, 250.00, 'AGENDADO') RETURNING id`,
       )
-      .bind(empCom.empresaId!)
+      .bind(empCom.empresaId!, cliCom!.id, srvNf.id)
       .first<{ id: number }>();
 
-    const pedNf = await ctx.d1
-      .prepare(
-        `INSERT INTO loja_pedidos (empresa_id, parceiro_id, valor_total, valor_frete, status, pagamento_status)
-         VALUES (?, ?, 250.00, 0, 'separacao', 'PAGO') RETURNING id`,
-      )
-      .bind(empCom.empresaId!, cliCom!.id)
-      .first<{ id: number }>();
+    // Enquanto ainda está AGENDADO (não concluído), deve bloquear emissão de NFS-e
+    await assert.rejects(
+      () =>
+        emitirNfseAgendamentoBeloHorizonte(ctx.d1, {
+          empresaId: empCom.empresaId!,
+          agendamentoId: agNf!.id,
+        }),
+      /CONCLUÍDO/i,
+    );
 
+    // Marca o serviço na agenda como CONCLUIDO -> agora permite emitir NFS-e!
     await ctx.d1
-      .prepare(
-        `INSERT INTO loja_pedidos_itens (empresa_id, pedido_id, produto_id, quantidade, preco_unitario, subtotal)
-         VALUES (?, ?, ?, 1, 250.00, 250.00)`,
-      )
-      .bind(empCom.empresaId!, pedNf!.id, prodNf!.id)
+      .prepare("UPDATE agendamentos SET status = 'CONCLUIDO' WHERE id = ?")
+      .bind(agNf!.id)
       .run();
 
     const xmlDireto = gerarXmlAbrasfBhiss({
@@ -1122,7 +1127,7 @@ describe('Cadastro de Empresa com Usuário (Banco Temporário Isolado)', () => {
       aliquotaIssPercentual: 2.0,
       itemListaServico: '14.01',
       codigoTributacaoMunicipio: '140100188',
-      discriminacao: 'Manutenção Técnica Especializada',
+      discriminacao: 'Banho e Tosa Especializado',
       prestadorCnpj: '65491970000182',
       prestadorInscricaoMunicipal: '01234560015',
       tomadorDocumento: '52998224725',
@@ -1132,23 +1137,23 @@ describe('Cadastro de Empresa com Usuário (Banco Temporário Isolado)', () => {
     assert.ok(xmlDireto.includes('<ValorServicos>250.00</ValorServicos>'));
     assert.ok(xmlDireto.includes('<InscricaoMunicipal>01234560015</InscricaoMunicipal>'));
 
-    const resNfse = await emitirNfseBeloHorizonte(ctx.d1, {
+    const resNfse = await emitirNfseAgendamentoBeloHorizonte(ctx.d1, {
       empresaId: empCom.empresaId!,
-      pedidoId: pedNf!.id,
+      agendamentoId: agNf!.id,
     });
     assert.equal(resNfse.ok, true);
     assert.equal(resNfse.status, 'AUTORIZADA');
     assert.equal(resNfse.rpsNumero, 10);
     assert.ok(resNfse.nfseNumero && resNfse.nfseNumero.length >= 10);
-    assert.ok(resNfse.xmlEnvio.includes('Manutenção Técnica Especializada'));
+    assert.ok(resNfse.xmlEnvio.includes('Banho e Tosa Especializado'));
 
-    const pedAtualizado = await ctx.d1
-      .prepare('SELECT status, nfse_status, nfse_numero, nfse_rps_numero FROM loja_pedidos WHERE id = ?')
-      .bind(pedNf!.id)
+    const agAtualizado = await ctx.d1
+      .prepare('SELECT status, nfse_status, nfse_numero, nfse_rps_numero FROM agendamentos WHERE id = ?')
+      .bind(agNf!.id)
       .first<any>();
-    assert.equal(pedAtualizado.status, 'emissao_nota');
-    assert.equal(pedAtualizado.nfse_status, 'AUTORIZADA');
-    assert.equal(pedAtualizado.nfse_rps_numero, 10);
+    assert.equal(agAtualizado.status, 'CONCLUIDO');
+    assert.equal(agAtualizado.nfse_status, 'AUTORIZADA');
+    assert.equal(agAtualizado.nfse_rps_numero, 10);
 
     const empProxRps = await ctx.d1
       .prepare('SELECT nfse_bh_proximo_rps FROM empresas WHERE id = ?')
@@ -1157,7 +1162,7 @@ describe('Cadastro de Empresa com Usuário (Banco Temporário Isolado)', () => {
     assert.equal(empProxRps, 11);
   });
 
-  test('assinatura XMLDSig RSA-SHA1 e transmissão de arquivos XML e lotes RPS NFS-e Belo Horizonte', async () => {
+  test('assinatura XMLDSig RSA-SHA1 e transmissão de arquivos XML e lotes RPS de serviços concluídos da Agenda', async () => {
     const cad = await registrarEmpresaComUsuario(ctx.d1, {
       codigo: 'emp-nfse-tx',
       razao: 'SERVICOS BELO HORIZONTE LTDA',
@@ -1226,35 +1231,28 @@ describe('Cadastro de Empresa com Usuário (Banco Temporário Isolado)', () => {
     );
     assert.equal(sigOk, true);
 
-    // 2. Testa transmissão de Lote RPS a partir de múltiplos pedidos
+    // 2. Testa transmissão de Lote RPS a partir de múltiplos serviços CONCLUÍDOS da Agenda
     const cli = await ctx.d1
       .prepare("INSERT INTO parceiros (empresa_id, tipo_pessoa, eh_cliente, nome, documento, ativo) VALUES (?, 'F', 1, 'Tomador BH', '52998224725', 1) RETURNING id")
       .bind(empId)
       .first<{ id: number }>();
-    const prod = await ctx.d1
-      .prepare("INSERT INTO produtos (empresa_id, codigo, nome, preco_venda, estoque_atual, ativo) VALUES (?, 'S-BH', 'Serviço Mensal', 150, 10, 1) RETURNING id")
-      .bind(empId)
+    const srv = await criarServico(ctx.d1, empId, {
+      nome: 'Atendimento Veterinário',
+      duracaoMinutos: 45,
+      preco: 150,
+    });
+    const ag1 = await ctx.d1
+      .prepare("INSERT INTO agendamentos (empresa_id, parceiro_id, servico_id, data, hora_inicio, hora_fim, duracao_minutos, preco, status) VALUES (?, ?, ?, '2026-12-03', '09:00', '09:45', 45, 150, 'CONCLUIDO') RETURNING id")
+      .bind(empId, cli!.id, srv.id)
       .first<{ id: number }>();
-    const p1 = await ctx.d1
-      .prepare("INSERT INTO loja_pedidos (empresa_id, parceiro_id, valor_total, valor_frete, status, pagamento_status) VALUES (?, ?, 150, 0, 'novo', 'PAGO') RETURNING id")
-      .bind(empId, cli!.id)
+    const ag2 = await ctx.d1
+      .prepare("INSERT INTO agendamentos (empresa_id, parceiro_id, servico_id, data, hora_inicio, hora_fim, duracao_minutos, preco, status) VALUES (?, ?, ?, '2026-12-03', '10:00', '10:45', 45, 300, 'CONCLUIDO') RETURNING id")
+      .bind(empId, cli!.id, srv.id)
       .first<{ id: number }>();
-    const p2 = await ctx.d1
-      .prepare("INSERT INTO loja_pedidos (empresa_id, parceiro_id, valor_total, valor_frete, status, pagamento_status) VALUES (?, ?, 300, 0, 'separacao', 'PAGO') RETURNING id")
-      .bind(empId, cli!.id)
-      .first<{ id: number }>();
-    await ctx.d1
-      .prepare('INSERT INTO loja_pedidos_itens (empresa_id, pedido_id, produto_id, quantidade, preco_unitario, subtotal) VALUES (?, ?, ?, 1, 150, 150)')
-      .bind(empId, p1!.id, prod!.id)
-      .run();
-    await ctx.d1
-      .prepare('INSERT INTO loja_pedidos_itens (empresa_id, pedido_id, produto_id, quantidade, preco_unitario, subtotal) VALUES (?, ?, ?, 2, 150, 300)')
-      .bind(empId, p2!.id, prod!.id)
-      .run();
 
-    const txLote = await transmitirLotePedidosNfse(ctx.d1, {
+    const txLote = await transmitirLoteAgendamentosNfse(ctx.d1, {
       empresaId: empId,
-      pedidoIds: [p1!.id, p2!.id],
+      agendamentoIds: [ag1!.id, ag2!.id],
     });
     assert.equal(txLote.ok, true);
     assert.equal(txLote.qtdRps, 2);
@@ -1270,20 +1268,18 @@ describe('Cadastro de Empresa com Usuário (Banco Temporário Isolado)', () => {
       .first<number>('nfse_bh_proximo_rps');
     assert.equal(proxRps, 52);
 
-    // Pedidos do lote avançaram para a fase emissao_nota
-    const p1Pos = await ctx.d1
-      .prepare('SELECT status, nfse_rps_numero, nfse_protocolo FROM loja_pedidos WHERE id = ?')
-      .bind(p1!.id)
+    const ag1Pos = await ctx.d1
+      .prepare('SELECT nfse_rps_numero, nfse_protocolo FROM agendamentos WHERE id = ?')
+      .bind(ag1!.id)
       .first<any>();
-    assert.equal(p1Pos.status, 'emissao_nota');
-    assert.equal(p1Pos.nfse_rps_numero, 50);
+    assert.equal(ag1Pos.nfse_rps_numero, 50);
 
-    // 3. Testa transmissão de arquivo XML avulso + consulta de status + cancelamento
+    // 3. Testa transmissão de arquivo XML avulso vinculado ao agendamento + consulta + cancelamento
     const txArq = await transmitirArquivoXmlNfse(ctx.d1, {
       empresaId: empId,
       xmlConteudo: xmlBase,
       nomeArquivo: 'meu-rps-50.xml',
-      pedidoId: p1!.id,
+      agendamentoId: ag1!.id,
     });
     assert.equal(txArq.ok, true);
     assert.equal(txArq.operacao, 'GerarNfse');
@@ -1292,23 +1288,23 @@ describe('Cadastro de Empresa com Usuário (Banco Temporário Isolado)', () => {
 
     const cons = await consultarStatusNfseBeloHorizonte(ctx.d1, {
       empresaId: empId,
-      pedidoId: p1!.id,
+      agendamentoId: ag1!.id,
     });
     assert.equal(cons.ok, true);
     assert.equal(cons.status, 'AUTORIZADA');
 
     const canc = await cancelarNfseBeloHorizonte(ctx.d1, {
       empresaId: empId,
-      pedidoId: p1!.id,
+      agendamentoId: ag1!.id,
       justificativa: 'Teste de cancelamento',
       codigoCancelamento: '2',
     });
     assert.equal(canc.ok, true);
-    const p1Canc = await ctx.d1
-      .prepare('SELECT nfse_status FROM loja_pedidos WHERE id = ?')
-      .bind(p1!.id)
+    const ag1Canc = await ctx.d1
+      .prepare('SELECT nfse_status FROM agendamentos WHERE id = ?')
+      .bind(ag1!.id)
       .first<string>('nfse_status');
-    assert.equal(p1Canc, 'CANCELADA');
+    assert.equal(ag1Canc, 'CANCELADA');
 
     // 4. Decodificador de retorno SOAP BHISS Digital (outputXML escapado)
     const soapExemplo = `<S:Envelope xmlns:S="http://schemas.xmlsoap.org/soap/envelope/"><S:Body><GerarNfseResponse><outputXML>&lt;GerarNfseResposta&gt;&lt;ListaNfse&gt;&lt;CompNfse&gt;&lt;Nfse&gt;&lt;InfNfse&gt;&lt;Numero&gt;202600000000777&lt;/Numero&gt;&lt;CodigoVerificacao&gt;ABCD1234&lt;/CodigoVerificacao&gt;&lt;/InfNfse&gt;&lt;/Nfse&gt;&lt;/CompNfse&gt;&lt;/ListaNfse&gt;&lt;/GerarNfseResposta&gt;</outputXML></GerarNfseResponse></S:Body></S:Envelope>`;

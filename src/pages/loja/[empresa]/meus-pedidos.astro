@@ -66,7 +66,6 @@ const { results: pedidos } = await db()
             entrega_cep, entrega_logradouro, entrega_numero, entrega_complemento,
             entrega_bairro, entrega_cidade, entrega_uf,
             forma_pagamento, COALESCE(pagar_na_retirada, 0) AS pagar_na_retirada,
-            nfse_status, nfse_numero, nfse_codigo_verificacao, nfse_link,
             COALESCE(pagamento_status, 'PENDENTE') AS pagamento_status,
             nubank_pix_copia_cola, nubank_link_pagamento,
             infinitepay_link_pagamento,
@@ -94,10 +93,6 @@ const { results: pedidos } = await db()
     entrega_uf: string | null;
     forma_pagamento: string | null;
     pagar_na_retirada: number;
-    nfse_status: string | null;
-    nfse_numero: string | null;
-    nfse_codigo_verificacao: string | null;
-    nfse_link: string | null;
     pagamento_status: string;
     nubank_pix_copia_cola: string | null;
     nubank_link_pagamento: string | null;
@@ -135,7 +130,6 @@ const countCart = await db()
 const statusLabel: Record<string, { txt: string; cls: string }> = {
   novo: { txt: 'Recebido / Aguardando', cls: 'tag' },
   separacao: { txt: 'Em separação', cls: 'tag f' },
-  emissao_nota: { txt: '🧾 Emissão de Nota Fiscal', cls: 'tag' },
   entregue: { txt: 'Entregue / Concluído', cls: 'tag' },
   cancelado: { txt: 'Cancelado', cls: 'tag off' },
 };
@@ -165,28 +159,10 @@ const baseUrl = `/loja/${empCodigo}`;
             <span class="muted">· {ped.criado_em}</span>
             <span
               class={st.cls}
-              style={
-                ped.status === 'entregue'
-                  ? 'background:#dcfce7;color:#166534'
-                  : ped.status === 'emissao_nota'
-                    ? 'background:#ede9fe;color:#6d28d9;font-weight:700'
-                    : ''
-              }
+              style={ped.status === 'entregue' ? 'background:#dcfce7;color:#166534' : ''}
             >
               {st.txt}
             </span>
-            {ped.nfse_numero && (
-              <a
-                href={ped.nfse_link || 'https://bhissdigital.pbh.gov.br/nfse/pages/consultaNFS-e_cidadao.jsf'}
-                target="_blank"
-                rel="noopener"
-                class="tag"
-                style="background:#f0fdfa;color:#0f766e;font-weight:700;text-decoration:none"
-                title={ped.nfse_codigo_verificacao ? `Cód. Verificação: ${ped.nfse_codigo_verificacao}` : 'Consultar NFS-e BH'}
-              >
-                🏛️ NFS-e #{ped.nfse_numero} ↗
-              </a>
-            )}
             {ped.pagamento_status === 'PAGO' ? (
               <span class="tag ok" style="background:#dcfce7;color:#166534">💜 Pago</span>
             ) : ped.status !== 'cancelado' ? (

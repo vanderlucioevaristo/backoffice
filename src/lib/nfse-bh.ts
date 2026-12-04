@@ -1,5 +1,6 @@
 import { onlyDigits } from './validate.ts';
 import { assinarXmlAbrasfBhiss } from './nfse-xml-sign.ts';
+import { parseAgendaCamposValores } from './empresa-service.ts';
 
 export const COD_IBGE_BELO_HORIZONTE = '3106200';
 
@@ -17,13 +18,17 @@ export type OperacaoBhiss =
   | 'ConsultarNfsePorRps'
   | 'CancelarNfse';
 
-export interface ItemPedidoNfse {
-  codigo?: string | null;
-  produto_nome: string;
-  quantidade: number;
-  unidade?: string | null;
-  preco_unitario: number;
-  subtotal: number;
+export interface DadosAgendamentoDiscriminacao {
+  id: number;
+  servico_nome: string;
+  servico_descricao?: string | null;
+  data: string;
+  hora_inicio: string;
+  hora_fim: string;
+  duracao_minutos?: number | null;
+  profissional_nome?: string | null;
+  campos_personalizados?: string | null;
+  observacoes?: string | null;
 }
 
 export interface DadosXmlAbrasfBhiss {
@@ -171,25 +176,33 @@ export function montarEnvelopeSoapBhiss(operacao: OperacaoBhiss, xmlDados: strin
   return { soapAction: cfg.soapAction, soapBody };
 }
 
-export function montarDiscriminacaoPedidoNfse(
-  pedidoId: number,
-  itens: ItemPedidoNfse[],
-  observacoes?: string | null,
-): string {
-  const linhas = itens.map((it) => {
-    const qtd = Number(it.quantidade || 1);
-    const un = it.unidade || 'UN';
-    const sub = Number(it.subtotal || 0).toLocaleString('pt-BR', {
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2,
-    });
-    return `- ${it.produto_nome} (${qtd} ${un}) - R$ ${sub}`;
-  });
-  const base = [`Referente ao Pedido #${pedidoId}:`, ...linhas];
-  if (observacoes && observacoes.trim()) {
-    base.push(`Obs.: ${observacoes.trim()}`);
+function formatDataBr(ymd: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(ymd ?? ''));
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : String(ymd ?? '');
+}
+
+/**
+ * Monta automaticamente a discriminação do serviço para a NFS-e a partir do item da Agenda.
+ */
+export function montarDiscriminacaoAgendamentoNfse(ag: DadosAgendamentoDiscriminacao): string {
+  const linhas: string[] = [
+    `Prestação de serviço: ${ag.servico_nome} (Agendamento #${ag.id})`,
+    `Data/Horário: ${formatDataBr(ag.data)} das ${ag.hora_inicio} às ${ag.hora_fim}${ag.duracao_minutos ? ` (${ag.duracao_minutos} min)` : ''}`,
+  ];
+  if (ag.profissional_nome) {
+    linhas.push(`Profissional: ${ag.profissional_nome}`);
   }
-  return base.join('\n').slice(0, 1900);
+  if (ag.servico_descricao && ag.servico_descricao.trim()) {
+    linhas.push(`Descrição: ${ag.servico_descricao.trim()}`);
+  }
+  const camposExtras = parseAgendaCamposValores(ag.campos_personalizados);
+  if (camposExtras.length > 0) {
+    linhas.push(camposExtras.map((c) => `${c.label}: ${c.valor}`).join(' | '));
+  }
+  if (ag.observacoes && ag.observacoes.trim()) {
+    linhas.push(`Obs.: ${ag.observacoes.trim()}`);
+  }
+  return linhas.join('\n').slice(0, 1900);
 }
 
 function montarBlocoRpsXml(dados: DadosXmlAbrasfBhiss): string {
@@ -313,7 +326,7 @@ export function gerarXmlAbrasfBhiss(dados: DadosXmlAbrasfBhiss): string {
 
 /**
  * Gera o XML oficial de Lote RPS ABRASF 1.00 (EnviarLoteRpsEnvio) para transmitir
- * múltiplos pedidos em um único arquivo para a Prefeitura de Belo Horizonte.
+ * múltiplos agendamentos de serviço concluídos em um único arquivo para a Prefeitura de Belo Horizonte.
  */
 export function gerarXmlLoteRpsBhiss(params: {
   numeroLote: number;
@@ -391,7 +404,7 @@ export function gerarXmlCancelarNfseBhiss(
   cnpj: string,
   inscricaoMunicipal: string,
   nfseNumero: string,
-  codigoCancelamento: '1' | '2' | '4' = '2', // 1=Erro emissão, 2=Serviço não prestado, 4=Duplicidade
+  codigoCancelamento: '1' | '2' | '4' = '2',
 ): string {
   const prestCnpj = onlyDigits(cnpj).padStart(14, '0').slice(0, 14);
   const prestIm = onlyDigits(inscricaoMunicipal).slice(0, 15);
@@ -456,9 +469,6 @@ async function obterMtlsBindingCloudflare(): Promise<{ fetch: typeof fetch } | n
   return null;
 }
 
-/**
- * Tenta assinar o XML automaticamente se a empresa possui Chave Privada PEM + Certificado X.509 PEM.
- */
 async function assinarSeConfigurado(
   xml: string,
   emp: any,
@@ -486,13 +496,9 @@ async function assinarSeConfigurado(
   }
 }
 
-/**
- * Obtém token OAuth2 da Nuvem Fiscal a partir de "client_id:client_secret" no campo token.
- */
 async function obterTokenNuvemFiscal(credenciais: string): Promise<{ token: string | null; erro?: string }> {
   const raw = credenciais.trim();
   if (!raw.includes(':')) {
-    // Permite passar um Bearer token direto já emitido
     return { token: raw };
   }
   const idx = raw.indexOf(':');
@@ -533,9 +539,6 @@ interface ResultadoEnvioBruto {
   assinado: boolean;
 }
 
-/**
- * Executa a transmissão de um XML ABRASF 1.00 (já montado) via Proxy mTLS PBH ou Cloudflare mTLS Binding.
- */
 async function transmitirSoapBhiss(params: {
   emp: any;
   operacao: OperacaoBhiss;
@@ -624,7 +627,6 @@ async function transmitirSoapBhiss(params: {
     }
   }
 
-  // Modo PROXY_PBH_ABRASF (compatível com o transmissor oficial scripts/nfse-bh-transmissor.mjs e proxies SOAP genéricos)
   const endpointRaw = String(emp.nfse_bh_api_url || '').trim();
   const token = String(emp.nfse_bh_api_token || '').trim();
   if (!endpointRaw || !/^https?:\/\//i.test(endpointRaw)) {
@@ -823,67 +825,60 @@ export interface ResultadoEmissaoNfseBh {
 }
 
 /**
- * Emite NFS-e para a Prefeitura de Belo Horizonte (BHISS Digital) utilizando os dados do pedido,
- * assina XMLDSig (se certificado PEM estiver configurado), transmite pelo canal escolhido,
- * grava histórico em `nfse_emissoes` e `nfse_transmissoes` e atualiza o pedido.
+ * Emite NFS-e para a Prefeitura de Belo Horizonte (BHISS Digital) utilizando os dados de um
+ * item CONCLUÍDO da Agenda de Serviços, assina XMLDSig (se certificado PEM estiver configurado),
+ * transmite pelo canal configurado, grava histórico e atualiza o agendamento.
  */
-export async function emitirNfseBeloHorizonte(
+export async function emitirNfseAgendamentoBeloHorizonte(
   database: any,
   params: {
     empresaId: number;
-    pedidoId: number;
+    agendamentoId: number;
     discriminacaoCustom?: string;
     itemListaServicoCustom?: string;
     codigoTributacaoCustom?: string;
     aliquotaIssCustom?: number;
     valorServicosCustom?: number;
-    atualizarStatusPedido?: boolean;
   },
 ): Promise<ResultadoEmissaoNfseBh> {
   const emp = await buscarConfigEmpresaNfse(database, params.empresaId);
 
-  const ped = await database
+  const ag = await database
     .prepare(
-      `SELECT p.*,
+      `SELECT a.*,
+              s.nome AS servico_nome, s.descricao AS servico_descricao,
+              pr.nome AS profissional_nome,
               c.nome AS cliente_nome, c.documento AS cliente_doc, c.email AS cliente_email,
               c.telefone AS cliente_telefone, c.celular AS cliente_celular,
               c.cep, c.logradouro, c.numero, c.complemento, c.bairro, c.cidade, c.uf
-         FROM loja_pedidos p
-         JOIN parceiros c ON c.id = p.parceiro_id AND c.empresa_id = p.empresa_id
-        WHERE p.id = ? AND p.empresa_id = ?`,
+         FROM agendamentos a
+         JOIN servicos s ON s.id = a.servico_id AND s.empresa_id = a.empresa_id
+         JOIN parceiros c ON c.id = a.parceiro_id AND c.empresa_id = a.empresa_id
+         LEFT JOIN profissionais pr ON pr.id = a.profissional_id AND pr.empresa_id = a.empresa_id
+        WHERE a.id = ? AND a.empresa_id = ?`,
     )
-    .bind(params.pedidoId, params.empresaId)
+    .bind(params.agendamentoId, params.empresaId)
     .first<any>();
 
-  if (!ped) {
-    throw new Error('Pedido não encontrado.');
+  if (!ag) {
+    throw new Error('Agendamento de serviço não encontrado.');
   }
-
-  const { results: itens } = await database
-    .prepare(
-      `SELECT i.quantidade, i.preco_unitario, i.subtotal, pr.codigo, pr.nome AS produto_nome, pr.unidade
-         FROM loja_pedidos_itens i
-         JOIN produtos pr ON pr.id = i.produto_id AND pr.empresa_id = i.empresa_id
-        WHERE i.pedido_id = ? AND i.empresa_id = ?
-        ORDER BY i.id ASC`,
-    )
-    .bind(params.pedidoId, params.empresaId)
-    .all<ItemPedidoNfse>();
+  if (ag.status !== 'CONCLUIDO') {
+    throw new Error(
+      'Somente serviços marcados como CONCLUÍDO na agenda podem emitir Nota Fiscal de Serviço (NFS-e).',
+    );
+  }
 
   const modoEnvio = String(emp.nfse_bh_modo_envio || 'HOMOLOGACAO_SIMULADA');
   const ambiente = String(emp.nfse_bh_ambiente || 'HOMOLOGACAO');
   const rpsNumero = Math.max(1, Number(emp.nfse_bh_proximo_rps) || 1);
   const rpsSerie = String(emp.nfse_bh_serie_rps || 'RPS').slice(0, 5);
 
-  const valorBasePedido = Math.max(
-    0.01,
-    Math.round((Number(ped.valor_total || 0) - Number(ped.valor_frete || 0)) * 100) / 100 ||
-      Number(ped.valor_total || 0),
-  );
+  const valorBase = Math.max(0.01, Math.round(Number(ag.preco || 0) * 100) / 100);
   const valorServicos =
     params.valorServicosCustom && params.valorServicosCustom > 0
       ? Math.round(params.valorServicosCustom * 100) / 100
-      : valorBasePedido;
+      : valorBase;
 
   const itemListaServico = (params.itemListaServicoCustom || emp.nfse_bh_item_lista_servico || '14.01').trim();
   const codigoTributacao = (params.codigoTributacaoCustom || emp.nfse_bh_codigo_tributacao || '140100188').trim();
@@ -895,9 +890,8 @@ export async function emitirNfseBeloHorizonte(
 
   const discriminacao =
     (params.discriminacaoCustom && params.discriminacaoCustom.trim()) ||
-    montarDiscriminacaoPedidoNfse(ped.id, itens || [], ped.observacoes);
+    montarDiscriminacaoAgendamentoNfse(ag);
 
-  const usaOutroEnd = Number(ped.entrega_outro_endereco || 0) === 1;
   let xmlEnvio = gerarXmlAbrasfBhiss({
     rpsNumero,
     rpsSerie,
@@ -911,16 +905,16 @@ export async function emitirNfseBeloHorizonte(
     discriminacao,
     prestadorCnpj: emp.cnpj || '',
     prestadorInscricaoMunicipal: emp.nfse_bh_inscricao_municipal || '00000000000',
-    tomadorDocumento: ped.cliente_doc,
-    tomadorRazaoSocial: ped.cliente_nome || 'CONSUMIDOR',
-    tomadorLogradouro: usaOutroEnd ? ped.entrega_logradouro || ped.logradouro : ped.logradouro,
-    tomadorNumero: usaOutroEnd ? ped.entrega_numero || ped.numero : ped.numero,
-    tomadorComplemento: usaOutroEnd ? ped.entrega_complemento || ped.complemento : ped.complemento,
-    tomadorBairro: usaOutroEnd ? ped.entrega_bairro || ped.bairro : ped.bairro,
-    tomadorUf: usaOutroEnd ? ped.entrega_uf || ped.uf : ped.uf,
-    tomadorCep: usaOutroEnd ? ped.entrega_cep || ped.cep : ped.cep,
-    tomadorTelefone: ped.cliente_celular || ped.cliente_telefone,
-    tomadorEmail: ped.cliente_email,
+    tomadorDocumento: ag.cliente_doc,
+    tomadorRazaoSocial: ag.cliente_nome || 'CONSUMIDOR',
+    tomadorLogradouro: ag.logradouro,
+    tomadorNumero: ag.numero,
+    tomadorComplemento: ag.complemento,
+    tomadorBairro: ag.bairro,
+    tomadorUf: ag.uf,
+    tomadorCep: ag.cep,
+    tomadorTelefone: ag.cliente_celular || ag.cliente_telefone,
+    tomadorEmail: ag.cliente_email,
   });
 
   const prestCnpjLimpo = onlyDigits(emp.cnpj || '');
@@ -960,12 +954,12 @@ export async function emitirNfseBeloHorizonte(
 
     const ano = new Date(Date.now() - 3 * 60 * 60 * 1000).getFullYear();
     nfseNumero = `${ano}${String(rpsNumero).padStart(11, '0')}`;
-    const rawVer = `${emp.id}${ped.id}${rpsNumero}${Date.now().toString(36)}`.toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const rawVer = `${emp.id}${ag.id}${rpsNumero}${Date.now().toString(36)}`.toUpperCase().replace(/[^A-Z0-9]/g, '');
     codigoVerificacao = (rawVer + 'BHISS000').slice(0, 8);
-    protocolo = `PBH-HOM-${rpsNumero}-${ped.id}`;
+    protocolo = `PBH-HOM-AG${ag.id}-RPS${rpsNumero}`;
     linkConsulta = ENDPOINTS_PBH_BHISS.PORTAL_CONSULTA;
     status = 'AUTORIZADA';
-    mensagem = `NFS-e Belo Horizonte (Homologação/Simulação BHISS) gerada com sucesso! RPS ${rpsNumero}/${rpsSerie} → NFS-e nº ${nfseNumero} (Cód. Verificação: ${codigoVerificacao}).${assinado ? ' XML assinado digitalmente (XMLDSig RSA-SHA1).' : ' XML ABRASF 1.00 pronto para download ou transmissão.'}`;
+    mensagem = `NFS-e Belo Horizonte (Homologação/Simulação BHISS) emitida para o agendamento #${ag.id}! RPS ${rpsNumero}/${rpsSerie} → NFS-e nº ${nfseNumero} (Cód. Verificação: ${codigoVerificacao}).${assinado ? ' XML assinado digitalmente (XMLDSig RSA-SHA1).' : ''}`;
     xmlRetorno = `<?xml version="1.0" encoding="UTF-8"?>
 <GerarNfseResposta xmlns="http://www.abrasf.org.br/nfse.xsd">
   <ListaNfse>
@@ -989,8 +983,8 @@ export async function emitirNfseBeloHorizonte(
     if (!token) {
       mensagem = 'Configure o Token da API Focus NFe em Minha Loja → NFS-e Belo Horizonte.';
     } else {
-      const ref = `EMP${emp.id}-PED${ped.id}-RPS${rpsNumero}`;
-      const tomDoc = onlyDigits(ped.cliente_doc || '');
+      const ref = `EMP${emp.id}-AG${ag.id}-RPS${rpsNumero}`;
+      const tomDoc = onlyDigits(ag.cliente_doc || '');
       const payloadFocus = {
         data_emissao: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString().slice(0, 19),
         natureza_operacao: Number(emp.nfse_bh_natureza_operacao || 1),
@@ -1002,15 +996,15 @@ export async function emitirNfseBeloHorizonte(
         },
         tomador: {
           ...(tomDoc.length === 14 ? { cnpj: tomDoc } : tomDoc.length === 11 ? { cpf: tomDoc } : {}),
-          razao_social: ped.cliente_nome || 'CONSUMIDOR',
-          email: ped.cliente_email || undefined,
+          razao_social: ag.cliente_nome || 'CONSUMIDOR',
+          email: ag.cliente_email || undefined,
           endereco: {
-            logradouro: (usaOutroEnd ? ped.entrega_logradouro : ped.logradouro) || 'Nao informado',
-            numero: (usaOutroEnd ? ped.entrega_numero : ped.numero) || 'S/N',
-            bairro: (usaOutroEnd ? ped.entrega_bairro : ped.bairro) || 'Centro',
+            logradouro: ag.logradouro || 'Nao informado',
+            numero: ag.numero || 'S/N',
+            bairro: ag.bairro || 'Centro',
             codigo_municipio: COD_IBGE_BELO_HORIZONTE,
-            uf: (usaOutroEnd ? ped.entrega_uf : ped.uf) || 'MG',
-            cep: onlyDigits((usaOutroEnd ? ped.entrega_cep : ped.cep) || '30110000'),
+            uf: ag.uf || 'MG',
+            cep: onlyDigits(ag.cep || '30110000'),
           },
         },
         servico: {
@@ -1078,10 +1072,10 @@ export async function emitirNfseBeloHorizonte(
         status = 'REJEITADA';
         mensagem = authRes.erro || 'Não foi possível autenticar na Nuvem Fiscal.';
       } else {
-        const tomDoc = onlyDigits(ped.cliente_doc || '');
+        const tomDoc = onlyDigits(ag.cliente_doc || '');
         const payloadNuvem = {
           ambiente: ambiente === 'PRODUCAO' ? 'producao' : 'homologacao',
-          referencia: `EMP${emp.id}-PED${ped.id}-RPS${rpsNumero}`,
+          referencia: `EMP${emp.id}-AG${ag.id}-RPS${rpsNumero}`,
           infDPS: {
             dhEmi: new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString().slice(0, 19) + '-03:00',
             serie: rpsSerie,
@@ -1093,8 +1087,8 @@ export async function emitirNfseBeloHorizonte(
             },
             toma: {
               ...(tomDoc.length === 14 ? { CNPJ: tomDoc } : tomDoc.length === 11 ? { CPF: tomDoc } : {}),
-              xNome: ped.cliente_nome || 'CONSUMIDOR',
-              email: ped.cliente_email || undefined,
+              xNome: ag.cliente_nome || 'CONSUMIDOR',
+              email: ag.cliente_email || undefined,
             },
             serv: {
               locPrest: { cLocPrestacao: COD_IBGE_BELO_HORIZONTE },
@@ -1175,11 +1169,11 @@ export async function emitirNfseBeloHorizonte(
     assinado = resSoap.assinado;
   }
 
-  // Registra histórico de emissão
+  // Registra histórico de emissão do agendamento
   await database
     .prepare(
-      `INSERT INTO nfse_emissoes
-         (empresa_id, pedido_id, ambiente, modo_envio, rps_numero, rps_serie,
+      `INSERT INTO nfse_agendamentos_emissoes
+         (empresa_id, agendamento_id, ambiente, modo_envio, rps_numero, rps_serie,
           nfse_numero, codigo_verificacao, protocolo, status,
           valor_servicos, aliquota_iss, valor_iss, item_lista_servico, codigo_tributacao,
           discriminacao, link_consulta, mensagem, xml_envio, xml_retorno)
@@ -1187,7 +1181,7 @@ export async function emitirNfseBeloHorizonte(
     )
     .bind(
       emp.id,
-      ped.id,
+      ag.id,
       ambiente,
       modoEnvio,
       rpsNumero,
@@ -1209,18 +1203,18 @@ export async function emitirNfseBeloHorizonte(
     )
     .run();
 
-  // Registra também na central de transmissões
+  // Registra na central de transmissões
   await database
     .prepare(
       `INSERT INTO nfse_transmissoes
-         (empresa_id, pedido_id, tipo, operacao, nome_arquivo, ambiente, modo_envio, assinado,
-          status, protocolo, nfse_numero, codigo_verificacao, pedidos_ids, qtd_rps, mensagem, xml_envio, xml_retorno)
-       VALUES (?, ?, 'PEDIDO', 'GerarNfse', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+         (empresa_id, agendamento_id, tipo, operacao, nome_arquivo, ambiente, modo_envio, assinado,
+          status, protocolo, nfse_numero, codigo_verificacao, agendamentos_ids, qtd_rps, mensagem, xml_envio, xml_retorno)
+       VALUES (?, ?, 'AGENDAMENTO', 'GerarNfse', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`,
     )
     .bind(
       emp.id,
-      ped.id,
-      `nfse-bh-pedido-${ped.id}-rps-${rpsNumero}.xml`,
+      ag.id,
+      `nfse-bh-agendamento-${ag.id}-rps-${rpsNumero}.xml`,
       ambiente,
       modoEnvio,
       assinado ? 1 : 0,
@@ -1228,7 +1222,7 @@ export async function emitirNfseBeloHorizonte(
       protocolo,
       nfseNumero,
       codigoVerificacao,
-      String(ped.id),
+      String(ag.id),
       mensagem,
       xmlEnvio,
       xmlRetorno,
@@ -1236,13 +1230,10 @@ export async function emitirNfseBeloHorizonte(
     .run()
     .catch(() => {});
 
-  const deveAvancarFase =
-    params.atualizarStatusPedido !== false &&
-    (ped.status === 'novo' || ped.status === 'separacao');
-
+  // Atualiza dados da NFS-e no agendamento
   await database
     .prepare(
-      `UPDATE loja_pedidos
+      `UPDATE agendamentos
           SET nfse_status = ?,
               nfse_rps_numero = ?,
               nfse_rps_serie = ?,
@@ -1253,9 +1244,7 @@ export async function emitirNfseBeloHorizonte(
               nfse_mensagem = ?,
               nfse_xml_envio = ?,
               nfse_xml_retorno = COALESCE(?, nfse_xml_retorno),
-              nfse_emitida_em = CASE WHEN ? IN ('AUTORIZADA', 'PROCESSANDO') THEN datetime('now') ELSE nfse_emitida_em END,
-              status = CASE WHEN ? = 1 THEN 'emissao_nota' ELSE status END,
-              atualizado_em = datetime('now')
+              nfse_emitida_em = CASE WHEN ? IN ('AUTORIZADA', 'PROCESSANDO') THEN datetime('now') ELSE nfse_emitida_em END
         WHERE id = ? AND empresa_id = ?`,
     )
     .bind(
@@ -1270,8 +1259,7 @@ export async function emitirNfseBeloHorizonte(
       xmlEnvio,
       xmlRetorno,
       status,
-      deveAvancarFase ? 1 : 0,
-      ped.id,
+      ag.id,
       emp.id,
     )
     .run();
@@ -1310,7 +1298,7 @@ export async function transmitirArquivoXmlNfse(
     xmlConteudo: string;
     nomeArquivo?: string;
     operacao?: OperacaoBhiss | 'AUTO';
-    pedidoId?: number | null;
+    agendamentoId?: number | null;
   },
 ): Promise<{
   ok: boolean;
@@ -1409,7 +1397,6 @@ export async function transmitirArquivoXmlNfse(
       modoEnvio: modoEnvio as 'PROXY_PBH_ABRASF' | 'CF_MTLS_DIRETO',
     });
   } else {
-    // Focus NFe / Nuvem Fiscal usam JSON por pedido, não envio arbitrário de XML ABRASF
     const ass = await assinarSeConfigurado(xmlBruto, emp);
     resultado = {
       status: 'REJEITADA',
@@ -1418,7 +1405,7 @@ export async function transmitirArquivoXmlNfse(
       protocolo: null,
       linkConsulta: null,
       mensagem:
-        `O modo atual (${modoEnvio}) transmite via JSON por pedido. Para transmitir arquivos XML ABRASF 1.00 diretamente à PBH, selecione "Proxy mTLS Próprio → SOAP BHISS Digital" (usando npm run nfse:transmissor) ou "Cloudflare mTLS Direto" em Minha Loja → NFS-e Belo Horizonte.`,
+        `O modo atual (${modoEnvio}) transmite via JSON por serviço. Para transmitir arquivos XML ABRASF 1.00 diretamente à PBH, selecione "Transmissor mTLS Próprio → SOAP BHISS Digital" (usando npm run nfse:transmissor) ou "Cloudflare mTLS Direto" em Minha Loja → NFS-e Belo Horizonte.`,
       xmlEnviadoFinal: ass.xmlFinal,
       xmlRetorno: null,
       assinado: ass.assinado,
@@ -1428,13 +1415,13 @@ export async function transmitirArquivoXmlNfse(
   const ins = await database
     .prepare(
       `INSERT INTO nfse_transmissoes
-         (empresa_id, pedido_id, tipo, operacao, nome_arquivo, ambiente, modo_envio, assinado,
-          status, protocolo, nfse_numero, codigo_verificacao, pedidos_ids, qtd_rps, mensagem, xml_envio, xml_retorno)
+         (empresa_id, agendamento_id, tipo, operacao, nome_arquivo, ambiente, modo_envio, assinado,
+          status, protocolo, nfse_numero, codigo_verificacao, agendamentos_ids, qtd_rps, mensagem, xml_envio, xml_retorno)
        VALUES (?, ?, 'ARQUIVO_XML', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
     )
     .bind(
       emp.id,
-      params.pedidoId || null,
+      params.agendamentoId || null,
       operacao,
       nomeArquivo,
       ambiente,
@@ -1444,7 +1431,7 @@ export async function transmitirArquivoXmlNfse(
       resultado.protocolo,
       resultado.nfseNumero,
       resultado.codigoVerificacao,
-      params.pedidoId ? String(params.pedidoId) : null,
+      params.agendamentoId ? String(params.agendamentoId) : null,
       qtdRps,
       resultado.mensagem,
       resultado.xmlEnviadoFinal,
@@ -1452,11 +1439,10 @@ export async function transmitirArquivoXmlNfse(
     )
     .first<{ id: number }>();
 
-  // Se foi vinculado a um pedido e a transmissão foi bem-sucedida, atualiza o pedido
-  if (params.pedidoId && ['AUTORIZADA', 'PROCESSANDO', 'CANCELADA'].includes(resultado.status)) {
+  if (params.agendamentoId && ['AUTORIZADA', 'PROCESSANDO', 'CANCELADA'].includes(resultado.status)) {
     await database
       .prepare(
-        `UPDATE loja_pedidos
+        `UPDATE agendamentos
             SET nfse_status = ?,
                 nfse_numero = COALESCE(?, nfse_numero),
                 nfse_codigo_verificacao = COALESCE(?, nfse_codigo_verificacao),
@@ -1465,9 +1451,7 @@ export async function transmitirArquivoXmlNfse(
                 nfse_mensagem = ?,
                 nfse_xml_envio = ?,
                 nfse_xml_retorno = COALESCE(?, nfse_xml_retorno),
-                nfse_emitida_em = COALESCE(nfse_emitida_em, datetime('now')),
-                status = CASE WHEN status IN ('novo', 'separacao') AND ? != 'CANCELADA' THEN 'emissao_nota' ELSE status END,
-                atualizado_em = datetime('now')
+                nfse_emitida_em = COALESCE(nfse_emitida_em, datetime('now'))
           WHERE id = ? AND empresa_id = ?`,
       )
       .bind(
@@ -1479,8 +1463,7 @@ export async function transmitirArquivoXmlNfse(
         resultado.mensagem,
         resultado.xmlEnviadoFinal,
         resultado.xmlRetorno,
-        resultado.status,
-        params.pedidoId,
+        params.agendamentoId,
         emp.id,
       )
       .run();
@@ -1502,14 +1485,14 @@ export async function transmitirArquivoXmlNfse(
 }
 
 /**
- * Gera e transmite um Lote RPS ABRASF 1.00 (EnviarLoteRpsEnvio) contendo múltiplos pedidos
- * em um único arquivo XML para a Prefeitura de Belo Horizonte.
+ * Gera e transmite um Lote RPS ABRASF 1.00 (EnviarLoteRpsEnvio) contendo múltiplos
+ * serviços CONCLUÍDOS da Agenda em um único arquivo XML para a Prefeitura de Belo Horizonte.
  */
-export async function transmitirLotePedidosNfse(
+export async function transmitirLoteAgendamentosNfse(
   database: any,
   params: {
     empresaId: number;
-    pedidoIds: number[];
+    agendamentoIds: number[];
     apenasGerarXml?: boolean;
   },
 ): Promise<{
@@ -1524,56 +1507,45 @@ export async function transmitirLotePedidosNfse(
   xmlEnvio: string;
   xmlRetorno: string | null;
 }> {
-  const idsUnicos = Array.from(new Set(params.pedidoIds.map((x) => Number(x)).filter((x) => Number.isFinite(x) && x > 0)));
+  const idsUnicos = Array.from(
+    new Set(params.agendamentoIds.map((x) => Number(x)).filter((x) => Number.isFinite(x) && x > 0)),
+  );
   if (idsUnicos.length === 0) {
-    throw new Error('Selecione ao menos um pedido para gerar/transmitir o lote RPS.');
+    throw new Error('Selecione ao menos um serviço concluído da agenda para gerar/transmitir o lote RPS.');
   }
   if (idsUnicos.length > 50) {
     throw new Error('A Prefeitura de Belo Horizonte (ABRASF 1.00) permite no máximo 50 RPS por lote.');
   }
 
   const emp = await buscarConfigEmpresaNfse(database, params.empresaId);
-  const ambiente = String(emp.nfse_bh_ambiente || 'HOMOLOGACAO');
   const modoEnvio = String(emp.nfse_bh_modo_envio || 'HOMOLOGACAO_SIMULADA');
   const rpsSerie = String(emp.nfse_bh_serie_rps || 'RPS').slice(0, 5);
   let rpsAtual = Math.max(1, Number(emp.nfse_bh_proximo_rps) || 1);
   const numeroLote = rpsAtual;
 
   const itensRps: DadosXmlAbrasfBhiss[] = [];
-  const mapaPedidoRps: Array<{ pedidoId: number; rpsNumero: number }> = [];
+  const mapaAgRps: Array<{ agendamentoId: number; rpsNumero: number }> = [];
 
-  for (const pid of idsUnicos) {
-    const ped = await database
+  for (const agId of idsUnicos) {
+    const ag = await database
       .prepare(
-        `SELECT p.*,
+        `SELECT a.*,
+                s.nome AS servico_nome, s.descricao AS servico_descricao,
+                pr.nome AS profissional_nome,
                 c.nome AS cliente_nome, c.documento AS cliente_doc, c.email AS cliente_email,
                 c.telefone AS cliente_telefone, c.celular AS cliente_celular,
                 c.cep, c.logradouro, c.numero, c.complemento, c.bairro, c.cidade, c.uf
-           FROM loja_pedidos p
-           JOIN parceiros c ON c.id = p.parceiro_id AND c.empresa_id = p.empresa_id
-          WHERE p.id = ? AND p.empresa_id = ?`,
+           FROM agendamentos a
+           JOIN servicos s ON s.id = a.servico_id AND s.empresa_id = a.empresa_id
+           JOIN parceiros c ON c.id = a.parceiro_id AND c.empresa_id = a.empresa_id
+           LEFT JOIN profissionais pr ON pr.id = a.profissional_id AND pr.empresa_id = a.empresa_id
+          WHERE a.id = ? AND a.empresa_id = ? AND a.status = 'CONCLUIDO'`,
       )
-      .bind(pid, emp.id)
+      .bind(agId, emp.id)
       .first<any>();
-    if (!ped) continue;
+    if (!ag) continue;
 
-    const { results: itens } = await database
-      .prepare(
-        `SELECT i.quantidade, i.preco_unitario, i.subtotal, pr.codigo, pr.nome AS produto_nome, pr.unidade
-           FROM loja_pedidos_itens i
-           JOIN produtos pr ON pr.id = i.produto_id AND pr.empresa_id = i.empresa_id
-          WHERE i.pedido_id = ? AND i.empresa_id = ?
-          ORDER BY i.id ASC`,
-      )
-      .bind(pid, emp.id)
-      .all<ItemPedidoNfse>();
-
-    const valorServ = Math.max(
-      0.01,
-      Math.round((Number(ped.valor_total || 0) - Number(ped.valor_frete || 0)) * 100) / 100 ||
-        Number(ped.valor_total || 0),
-    );
-    const usaOutroEnd = Number(ped.entrega_outro_endereco || 0) === 1;
+    const valorServ = Math.max(0.01, Math.round(Number(ag.preco || 0) * 100) / 100);
     itensRps.push({
       rpsNumero: rpsAtual,
       rpsSerie,
@@ -1584,26 +1556,26 @@ export async function transmitirLotePedidosNfse(
       aliquotaIssPercentual: Number(emp.nfse_bh_aliquota_iss ?? 2.0),
       itemListaServico: emp.nfse_bh_item_lista_servico || '14.01',
       codigoTributacaoMunicipio: emp.nfse_bh_codigo_tributacao || '140100188',
-      discriminacao: montarDiscriminacaoPedidoNfse(ped.id, itens || [], ped.observacoes),
+      discriminacao: montarDiscriminacaoAgendamentoNfse(ag),
       prestadorCnpj: emp.cnpj || '',
       prestadorInscricaoMunicipal: emp.nfse_bh_inscricao_municipal || '00000000000',
-      tomadorDocumento: ped.cliente_doc,
-      tomadorRazaoSocial: ped.cliente_nome || 'CONSUMIDOR',
-      tomadorLogradouro: usaOutroEnd ? ped.entrega_logradouro || ped.logradouro : ped.logradouro,
-      tomadorNumero: usaOutroEnd ? ped.entrega_numero || ped.numero : ped.numero,
-      tomadorComplemento: usaOutroEnd ? ped.entrega_complemento || ped.complemento : ped.complemento,
-      tomadorBairro: usaOutroEnd ? ped.entrega_bairro || ped.bairro : ped.bairro,
-      tomadorUf: usaOutroEnd ? ped.entrega_uf || ped.uf : ped.uf,
-      tomadorCep: usaOutroEnd ? ped.entrega_cep || ped.cep : ped.cep,
-      tomadorTelefone: ped.cliente_celular || ped.cliente_telefone,
-      tomadorEmail: ped.cliente_email,
+      tomadorDocumento: ag.cliente_doc,
+      tomadorRazaoSocial: ag.cliente_nome || 'CONSUMIDOR',
+      tomadorLogradouro: ag.logradouro,
+      tomadorNumero: ag.numero,
+      tomadorComplemento: ag.complemento,
+      tomadorBairro: ag.bairro,
+      tomadorUf: ag.uf,
+      tomadorCep: ag.cep,
+      tomadorTelefone: ag.cliente_celular || ag.cliente_telefone,
+      tomadorEmail: ag.cliente_email,
     });
-    mapaPedidoRps.push({ pedidoId: ped.id, rpsNumero: rpsAtual });
+    mapaAgRps.push({ agendamentoId: ag.id, rpsNumero: rpsAtual });
     rpsAtual += 1;
   }
 
   if (itensRps.length === 0) {
-    throw new Error('Nenhum dos pedidos selecionados foi encontrado.');
+    throw new Error('Nenhum serviço com status CONCLUÍDO foi encontrado entre os itens selecionados.');
   }
 
   const xmlLoteBruto = gerarXmlLoteRpsBhiss({
@@ -1623,30 +1595,32 @@ export async function transmitirLotePedidosNfse(
       status: 'PROCESSANDO',
       assinado: ass.assinado,
       protocolo: null,
-      mensagem: `Arquivo XML de Lote RPS nº ${numeroLote} (${itensRps.length} pedido(s)) gerado com sucesso.`,
+      mensagem: `Arquivo XML de Lote RPS nº ${numeroLote} (${itensRps.length} serviço(s)) gerado com sucesso.`,
       xmlEnvio: ass.xmlFinal,
       xmlRetorno: null,
     };
   }
 
-  // Se o modo for FOCUS_NFE ou NUVEM_FISCAL, transmite individualmente cada pedido em sequência
   if (modoEnvio === 'FOCUS_NFE' || modoEnvio === 'NUVEM_FISCAL') {
     let okCount = 0;
     const msgs: string[] = [];
-    for (const item of mapaPedidoRps) {
-      const r = await emitirNfseBeloHorizonte(database, { empresaId: emp.id, pedidoId: item.pedidoId });
+    for (const item of mapaAgRps) {
+      const r = await emitirNfseAgendamentoBeloHorizonte(database, {
+        empresaId: emp.id,
+        agendamentoId: item.agendamentoId,
+      });
       if (r.ok) okCount += 1;
-      msgs.push(`#${item.pedidoId}: ${r.status}`);
+      msgs.push(`Ag#${item.agendamentoId}: ${r.status}`);
     }
     return {
       ok: okCount > 0,
       transmissaoId: 0,
       numeroLote,
-      qtdRps: mapaPedidoRps.length,
-      status: okCount === mapaPedidoRps.length ? 'PROCESSANDO' : okCount > 0 ? 'PROCESSANDO' : 'REJEITADA',
+      qtdRps: mapaAgRps.length,
+      status: okCount > 0 ? 'PROCESSANDO' : 'REJEITADA',
       assinado: true,
       protocolo: `LOTE-${numeroLote}`,
-      mensagem: `Lote via ${modoEnvio}: ${okCount}/${mapaPedidoRps.length} pedidos transmitidos (${msgs.join(', ')}).`,
+      mensagem: `Lote via ${modoEnvio}: ${okCount}/${mapaAgRps.length} serviços transmitidos (${msgs.join(', ')}).`,
       xmlEnvio: xmlLoteBruto,
       xmlRetorno: null,
     };
@@ -1655,24 +1629,23 @@ export async function transmitirLotePedidosNfse(
   const tx = await transmitirArquivoXmlNfse(database, {
     empresaId: emp.id,
     xmlConteudo: xmlLoteBruto,
-    nomeArquivo: `lote-rps-bh-${numeroLote}-${itensRps.length}pedidos.xml`,
+    nomeArquivo: `lote-rps-bh-${numeroLote}-${itensRps.length}servicos.xml`,
     operacao: 'RecepcionarLoteRps',
   });
 
-  // Atualiza tipo e pedidos_ids na tabela nfse_transmissoes
   if (tx.transmissaoId) {
     await database
-      .prepare(`UPDATE nfse_transmissoes SET tipo = 'LOTE_PEDIDOS', pedidos_ids = ? WHERE id = ?`)
-      .bind(mapaPedidoRps.map((x) => x.pedidoId).join(','), tx.transmissaoId)
+      .prepare(`UPDATE nfse_transmissoes SET tipo = 'LOTE_AGENDAMENTOS', agendamentos_ids = ? WHERE id = ?`)
+      .bind(mapaAgRps.map((x) => x.agendamentoId).join(','), tx.transmissaoId)
       .run()
       .catch(() => {});
   }
 
   if (tx.ok) {
-    for (const item of mapaPedidoRps) {
+    for (const item of mapaAgRps) {
       await database
         .prepare(
-          `UPDATE loja_pedidos
+          `UPDATE agendamentos
               SET nfse_status = ?,
                   nfse_rps_numero = ?,
                   nfse_rps_serie = ?,
@@ -1681,9 +1654,7 @@ export async function transmitirLotePedidosNfse(
                   nfse_mensagem = ?,
                   nfse_xml_envio = ?,
                   nfse_xml_retorno = COALESCE(?, nfse_xml_retorno),
-                  nfse_emitida_em = COALESCE(nfse_emitida_em, datetime('now')),
-                  status = CASE WHEN status IN ('novo', 'separacao') THEN 'emissao_nota' ELSE status END,
-                  atualizado_em = datetime('now')
+                  nfse_emitida_em = COALESCE(nfse_emitida_em, datetime('now'))
             WHERE id = ? AND empresa_id = ?`,
         )
         .bind(
@@ -1695,7 +1666,7 @@ export async function transmitirLotePedidosNfse(
           `Lote RPS #${numeroLote} transmitido (Protocolo: ${tx.protocolo || 'recebido'}).`,
           tx.xmlEnvio,
           tx.xmlRetorno,
-          item.pedidoId,
+          item.agendamentoId,
           emp.id,
         )
         .run();
@@ -1722,13 +1693,13 @@ export async function transmitirLotePedidosNfse(
 
 /**
  * Consulta o status de uma NFS-e / Protocolo já transmitido junto à Prefeitura de Belo Horizonte
- * (ou Focus NFe / Nuvem Fiscal) e atualiza o pedido caso já tenha sido autorizado.
+ * (ou Focus NFe / Nuvem Fiscal) e atualiza o agendamento da agenda caso já tenha sido autorizado.
  */
 export async function consultarStatusNfseBeloHorizonte(
   database: any,
   params: {
     empresaId: number;
-    pedidoId?: number | null;
+    agendamentoId?: number | null;
     protocolo?: string | null;
     rpsNumero?: number | null;
     rpsSerie?: string | null;
@@ -1746,22 +1717,22 @@ export async function consultarStatusNfseBeloHorizonte(
   const modoEnvio = String(emp.nfse_bh_modo_envio || 'HOMOLOGACAO_SIMULADA');
   const ambiente = String(emp.nfse_bh_ambiente || 'HOMOLOGACAO');
 
-  let ped: any = null;
-  if (params.pedidoId) {
-    ped = await database
-      .prepare('SELECT * FROM loja_pedidos WHERE id = ? AND empresa_id = ?')
-      .bind(params.pedidoId, emp.id)
+  let ag: any = null;
+  if (params.agendamentoId) {
+    ag = await database
+      .prepare('SELECT * FROM agendamentos WHERE id = ? AND empresa_id = ?')
+      .bind(params.agendamentoId, emp.id)
       .first<any>();
   }
 
-  const protocolo = String(params.protocolo || ped?.nfse_protocolo || '').trim();
-  const rpsNumero = Number(params.rpsNumero || ped?.nfse_rps_numero || 0);
-  const rpsSerie = String(params.rpsSerie || ped?.nfse_rps_serie || emp.nfse_bh_serie_rps || 'RPS');
+  const protocolo = String(params.protocolo || ag?.nfse_protocolo || '').trim();
+  const rpsNumero = Number(params.rpsNumero || ag?.nfse_rps_numero || 0);
+  const rpsSerie = String(params.rpsSerie || ag?.nfse_rps_serie || emp.nfse_bh_serie_rps || 'RPS');
 
   let status: 'AUTORIZADA' | 'PROCESSANDO' | 'REJEITADA' | 'CANCELADA' = 'PROCESSANDO';
-  let nfseNumero: string | null = ped?.nfse_numero || null;
-  let codigoVerificacao: string | null = ped?.nfse_codigo_verificacao || null;
-  let linkConsulta: string | null = ped?.nfse_link || ENDPOINTS_PBH_BHISS.PORTAL_CONSULTA;
+  let nfseNumero: string | null = ag?.nfse_numero || null;
+  let codigoVerificacao: string | null = ag?.nfse_codigo_verificacao || null;
+  let linkConsulta: string | null = ag?.nfse_link || ENDPOINTS_PBH_BHISS.PORTAL_CONSULTA;
   let mensagem = '';
   let xmlRetorno: string | null = null;
 
@@ -1882,20 +1853,19 @@ export async function consultarStatusNfseBeloHorizonte(
     xmlRetorno = res.xmlRetorno;
   }
 
-  if (ped) {
+  if (ag) {
     await database
       .prepare(
-        `UPDATE loja_pedidos
+        `UPDATE agendamentos
             SET nfse_status = ?,
                 nfse_numero = COALESCE(?, nfse_numero),
                 nfse_codigo_verificacao = COALESCE(?, nfse_codigo_verificacao),
                 nfse_link = COALESCE(?, nfse_link),
                 nfse_mensagem = ?,
-                nfse_xml_retorno = COALESCE(?, nfse_xml_retorno),
-                atualizado_em = datetime('now')
+                nfse_xml_retorno = COALESCE(?, nfse_xml_retorno)
           WHERE id = ? AND empresa_id = ?`,
       )
-      .bind(status, nfseNumero, codigoVerificacao, linkConsulta, mensagem, xmlRetorno, ped.id, emp.id)
+      .bind(status, nfseNumero, codigoVerificacao, linkConsulta, mensagem, xmlRetorno, ag.id, emp.id)
       .run();
   }
 
@@ -1911,25 +1881,26 @@ export async function consultarStatusNfseBeloHorizonte(
 }
 
 /**
- * Solicita o cancelamento da NFS-e junto à Prefeitura de Belo Horizonte (BHISS Digital), Focus NFe ou Nuvem Fiscal.
+ * Solicita o cancelamento da NFS-e de um agendamento junto à Prefeitura de Belo Horizonte (BHISS Digital),
+ * Focus NFe ou Nuvem Fiscal.
  */
 export async function cancelarNfseBeloHorizonte(
   database: any,
   params: {
     empresaId: number;
-    pedidoId: number;
+    agendamentoId: number;
     justificativa?: string;
     codigoCancelamento?: '1' | '2' | '4';
   },
 ): Promise<{ ok: boolean; mensagem: string; xmlRetorno: string | null }> {
   const emp = await buscarConfigEmpresaNfse(database, params.empresaId);
-  const ped = await database
-    .prepare('SELECT * FROM loja_pedidos WHERE id = ? AND empresa_id = ?')
-    .bind(params.pedidoId, emp.id)
+  const ag = await database
+    .prepare('SELECT * FROM agendamentos WHERE id = ? AND empresa_id = ?')
+    .bind(params.agendamentoId, emp.id)
     .first<any>();
-  if (!ped) throw new Error('Pedido não encontrado.');
-  if (!ped.nfse_numero && !ped.nfse_protocolo) {
-    throw new Error('Este pedido não possui NFS-e ou protocolo registrado para cancelamento.');
+  if (!ag) throw new Error('Agendamento não encontrado.');
+  if (!ag.nfse_numero && !ag.nfse_protocolo) {
+    throw new Error('Este agendamento não possui NFS-e ou protocolo registrado para cancelamento.');
   }
 
   const modoEnvio = String(emp.nfse_bh_modo_envio || 'HOMOLOGACAO_SIMULADA');
@@ -1941,13 +1912,13 @@ export async function cancelarNfseBeloHorizonte(
 
   if (modoEnvio === 'HOMOLOGACAO_SIMULADA') {
     ok = true;
-    mensagem = `NFS-e nº ${ped.nfse_numero || ped.nfse_protocolo} cancelada (Homologação Simulada). Motivo: ${justificativa}.`;
+    mensagem = `NFS-e nº ${ag.nfse_numero || ag.nfse_protocolo} cancelada (Homologação Simulada). Motivo: ${justificativa}.`;
   } else if (modoEnvio === 'FOCUS_NFE') {
     const token = String(emp.nfse_bh_api_token || '').trim();
     const baseApi =
       String(emp.nfse_bh_api_url || '').trim().replace(/\/+$/, '') ||
       (ambiente === 'PRODUCAO' ? 'https://api.focusnfe.com.br' : 'https://homologacao.focusnfe.com.br');
-    const ref = ped.nfse_protocolo;
+    const ref = ag.nfse_protocolo;
     const resp = await fetch(`${baseApi}/v2/nfse/${encodeURIComponent(ref)}`, {
       method: 'DELETE',
       headers: {
@@ -1971,7 +1942,7 @@ export async function cancelarNfseBeloHorizonte(
     if (!authRes.token) {
       mensagem = authRes.erro || 'Falha OAuth2 Nuvem Fiscal.';
     } else {
-      const resp = await fetch(`${baseApi}/nfse/${encodeURIComponent(ped.nfse_protocolo)}/cancelamento`, {
+      const resp = await fetch(`${baseApi}/nfse/${encodeURIComponent(ag.nfse_protocolo)}/cancelamento`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -1990,7 +1961,7 @@ export async function cancelarNfseBeloHorizonte(
     const xmlCanc = gerarXmlCancelarNfseBhiss(
       emp.cnpj || '',
       emp.nfse_bh_inscricao_municipal || '',
-      String(ped.nfse_numero || ''),
+      String(ag.nfse_numero || ''),
       params.codigoCancelamento || '2',
     );
     const res = await transmitirSoapBhiss({
@@ -2007,14 +1978,13 @@ export async function cancelarNfseBeloHorizonte(
   if (ok) {
     await database
       .prepare(
-        `UPDATE loja_pedidos
+        `UPDATE agendamentos
             SET nfse_status = 'CANCELADA',
                 nfse_mensagem = ?,
-                nfse_xml_retorno = COALESCE(?, nfse_xml_retorno),
-                atualizado_em = datetime('now')
+                nfse_xml_retorno = COALESCE(?, nfse_xml_retorno)
           WHERE id = ? AND empresa_id = ?`,
       )
-      .bind(mensagem, xmlRetorno, ped.id, emp.id)
+      .bind(mensagem, xmlRetorno, ag.id, emp.id)
       .run();
   }
 

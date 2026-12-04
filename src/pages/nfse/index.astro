@@ -4,7 +4,7 @@ import { db } from '../../lib/auth';
 import { formatMoney } from '../../lib/validate';
 import {
   transmitirArquivoXmlNfse,
-  transmitirLotePedidosNfse,
+  transmitirLoteAgendamentosNfse,
   consultarStatusNfseBeloHorizonte,
   testarConexaoTransmissorNfse,
   ENDPOINTS_PBH_BHISS,
@@ -37,26 +37,26 @@ if (Astro.request.method === 'POST') {
         nomeArquivo = fileObj.name || nomeArquivo;
       }
       const opRaw = String(f.get('operacao') || 'AUTO') as OperacaoBhiss | 'AUTO';
-      const pedidoIdVinc = Number(f.get('pedido_id')) || null;
+      const agendamentoIdVinc = Number(f.get('agendamento_id')) || null;
 
       const res = await transmitirArquivoXmlNfse(db(), {
         empresaId: u.empresaId,
         xmlConteudo,
         nomeArquivo: nomeArquivo || undefined,
         operacao: opRaw,
-        pedidoId: pedidoIdVinc,
+        agendamentoId: agendamentoIdVinc,
       });
       if (res.ok) {
         msgOk = `${res.mensagem}${res.protocolo ? ` · Protocolo: ${res.protocolo}` : ''}`;
       } else {
         msgErro = res.mensagem;
       }
-    } else if (acao === 'transmitir_lote_pedidos' || acao === 'baixar_lote_pedidos') {
-      const idsRaw = f.getAll('pedido_ids').map((x) => Number(x)).filter((x) => x > 0);
-      const apenasGerarXml = acao === 'baixar_lote_pedidos';
-      const res = await transmitirLotePedidosNfse(db(), {
+    } else if (acao === 'transmitir_lote_agendamentos' || acao === 'baixar_lote_agendamentos') {
+      const idsRaw = f.getAll('agendamento_ids').map((x) => Number(x)).filter((x) => x > 0);
+      const apenasGerarXml = acao === 'baixar_lote_agendamentos';
+      const res = await transmitirLoteAgendamentosNfse(db(), {
         empresaId: u.empresaId,
-        pedidoIds: idsRaw,
+        agendamentoIds: idsRaw,
         apenasGerarXml,
       });
       if (apenasGerarXml) {
@@ -64,7 +64,7 @@ if (Astro.request.method === 'POST') {
           status: 200,
           headers: {
             'Content-Type': 'application/xml; charset=utf-8',
-            'Content-Disposition': `attachment; filename="lote-rps-bh-${res.numeroLote}-${res.qtdRps}pedidos.xml"`,
+            'Content-Disposition': `attachment; filename="lote-rps-bh-${res.numeroLote}-${res.qtdRps}servicos.xml"`,
           },
         });
       }
@@ -73,15 +73,15 @@ if (Astro.request.method === 'POST') {
     } else if (acao === 'consultar_protocolo') {
       const protocolo = String(f.get('protocolo') || '').trim();
       const rpsNum = Number(f.get('rps_numero')) || null;
-      const pedidoId = Number(f.get('pedido_id')) || null;
-      if (!protocolo && !rpsNum && !pedidoId) {
-        throw new Error('Informe um Protocolo, Número de RPS ou Pedido para consultar na PBH.');
+      const agendamentoId = Number(f.get('agendamento_id')) || null;
+      if (!protocolo && !rpsNum && !agendamentoId) {
+        throw new Error('Informe um Protocolo, Número de RPS ou Agendamento para consultar na PBH.');
       }
       const res = await consultarStatusNfseBeloHorizonte(db(), {
         empresaId: u.empresaId,
         protocolo: protocolo || undefined,
         rpsNumero: rpsNum || undefined,
-        pedidoId: pedidoId || undefined,
+        agendamentoId: agendamentoId || undefined,
       });
       if (res.ok) msgOk = res.mensagem;
       else msgErro = res.mensagem;
@@ -109,17 +109,22 @@ const emp = await db()
   .bind(u.empresaId)
   .first<any>();
 
-const { results: pedidosPendentes } = await db()
+// Lista apenas serviços da Agenda marcados como CONCLUÍDO e ainda sem NFS-e autorizada
+const { results: servicosConcluidosPendentes } = await db()
   .prepare(
-    `SELECT p.id, p.status, p.valor_total, p.valor_frete, p.pagamento_status, p.criado_em,
-            p.nfse_status, p.nfse_numero, p.nfse_rps_numero, p.nfse_protocolo,
+    `SELECT a.id, a.data, a.hora_inicio, a.hora_fim, a.duracao_minutos, a.preco, a.status,
+            a.nfse_status, a.nfse_numero, a.nfse_rps_numero, a.nfse_protocolo,
+            s.nome AS servico_nome,
+            pr.nome AS profissional_nome,
             c.nome AS cliente_nome, c.documento AS cliente_doc
-       FROM loja_pedidos p
-       JOIN parceiros c ON c.id = p.parceiro_id AND c.empresa_id = p.empresa_id
-      WHERE p.empresa_id = ?
-        AND p.status != 'cancelado'
-        AND COALESCE(p.nfse_status, '') != 'AUTORIZADA'
-      ORDER BY p.id DESC
+       FROM agendamentos a
+       JOIN servicos s ON s.id = a.servico_id AND s.empresa_id = a.empresa_id
+       JOIN parceiros c ON c.id = a.parceiro_id AND c.empresa_id = a.empresa_id
+       LEFT JOIN profissionais pr ON pr.id = a.profissional_id AND pr.empresa_id = a.empresa_id
+      WHERE a.empresa_id = ?
+        AND a.status = 'CONCLUIDO'
+        AND COALESCE(a.nfse_status, '') != 'AUTORIZADA'
+      ORDER BY a.data DESC, a.hora_inicio DESC
       LIMIT 60`,
   )
   .bind(u.empresaId)
@@ -127,8 +132,8 @@ const { results: pedidosPendentes } = await db()
 
 const { results: transmissoes } = await db()
   .prepare(
-    `SELECT id, pedido_id, tipo, operacao, nome_arquivo, ambiente, modo_envio, assinado,
-            status, protocolo, nfse_numero, codigo_verificacao, pedidos_ids, qtd_rps,
+    `SELECT id, agendamento_id, tipo, operacao, nome_arquivo, ambiente, modo_envio, assinado,
+            status, protocolo, nfse_numero, codigo_verificacao, agendamentos_ids, qtd_rps,
             mensagem, criado_em,
             CASE WHEN xml_envio IS NOT NULL AND xml_envio != '' THEN 1 ELSE 0 END AS tem_xml_envio,
             CASE WHEN xml_retorno IS NOT NULL AND xml_retorno != '' THEN 1 ELSE 0 END AS tem_xml_retorno
@@ -147,6 +152,11 @@ const modoLabel: Record<string, string> = {
   FOCUS_NFE: 'API Focus NFe (Certificado A1)',
   NUVEM_FISCAL: 'API Nuvem Fiscal (OAuth2 REST)',
 };
+
+function formatDataBr(ymd: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(ymd ?? ''));
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : String(ymd ?? '');
+}
 ---
 
 <Layout title="Transmissão NFS-e BH" active="nfse">
@@ -154,10 +164,11 @@ const modoLabel: Record<string, string> = {
     <div>
       <h1 style="margin:0;color:#0f766e">🏛️ Central de Transmissão NFS-e — Belo Horizonte (BHISS Digital)</h1>
       <small class="muted">
-        Assinatura XMLDSig (RSA-SHA1), envio de arquivos XML ABRASF 1.00, lotes de RPS por pedido e consulta de protocolos na Prefeitura de BH.
+        Assinatura XMLDSig (RSA-SHA1), envio de arquivos XML ABRASF 1.00, lotes de RPS para serviços concluídos da Agenda e consulta de protocolos na PBH.
       </small>
     </div>
     <span class="spacer"></span>
+    <a class="btn sec sm" href="/agendamentos">📅 Ir para a Agenda</a>
     <form method="post" style="display:inline">
       <input type="hidden" name="_acao" value="testar_conexao" />
       <button class="sec sm">🔌 Testar Conexão PBH</button>
@@ -237,8 +248,8 @@ const modoLabel: Record<string, string> = {
         </div>
 
         <div class="c3">
-          <label>Vincular ao Pedido # (opc.)</label>
-          <input type="number" name="pedido_id" min="1" step="1" placeholder="Ex: 42" />
+          <label>Vincular ao Agendamento # (opc.)</label>
+          <input type="number" name="agendamento_id" min="1" step="1" placeholder="Ex: 15" />
         </div>
 
         <div class="c12">
@@ -267,21 +278,21 @@ const modoLabel: Record<string, string> = {
     <div class="card c5" style="border-left:4px solid #7c3aed">
       <h2 style="margin-top:0;color:#6d28d9">🔄 Consultar Protocolo / Status na PBH</h2>
       <p class="muted" style="font-size:12.5px;margin-top:0">
-        Lotes RPS enviados via <code>RecepcionarLoteRps</code> ou gateways assíncronos (Focus NFe / Nuvem Fiscal) retornam um protocolo. Consulte aqui para buscar o número oficial da NFS-e e atualizar o pedido.
+        Lotes RPS enviados via <code>RecepcionarLoteRps</code> ou gateways assíncronos (Focus NFe / Nuvem Fiscal) retornam um protocolo. Consulte aqui para buscar o número oficial da NFS-e e atualizar o agendamento.
       </p>
       <form method="post" class="grid">
         <input type="hidden" name="_acao" value="consultar_protocolo" />
         <div class="c12">
           <label>Protocolo PBH / Referência Gateway</label>
-          <input name="protocolo" placeholder="Ex: PBH-XML-... ou EMP1-PED42-RPS10" />
+          <input name="protocolo" placeholder="Ex: PBH-XML-... ou EMP1-AG15-RPS10" />
         </div>
         <div class="c6">
           <label>Ou Nº do RPS</label>
           <input type="number" name="rps_numero" min="1" placeholder="Ex: 15" />
         </div>
         <div class="c6">
-          <label>Atualizar Pedido # (opcional)</label>
-          <input type="number" name="pedido_id" min="1" placeholder="Ex: 42" />
+          <label>Atualizar Agendamento # (opc.)</label>
+          <input type="number" name="agendamento_id" min="1" placeholder="Ex: 15" />
         </div>
         <div class="c12">
           <button style="width:100%;background:#6d28d9;border-color:#6d28d9;font-weight:700">
@@ -302,20 +313,20 @@ const modoLabel: Record<string, string> = {
     </div>
   </div>
 
-  <!-- Card 2: Gerar e Transmitir Lote RPS a partir de Pedidos -->
+  <!-- Card 2: Gerar e Transmitir Lote RPS a partir de Serviços Concluídos da Agenda -->
   <div class="card" style="border-left:4px solid #16a34a">
     <div class="row" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">
       <div>
-        <h2 style="margin:0;color:#15803d">📦 Transmitir Pedidos em Lote RPS (ABRASF 1.00 — EnviarLoteRpsEnvio)</h2>
+        <h2 style="margin:0;color:#15803d">📦 Transmitir Serviços Concluídos da Agenda em Lote RPS (EnviarLoteRpsEnvio)</h2>
         <small class="muted">
-          Selecione um ou mais pedidos pendentes de NFS-e para gerar um único arquivo XML de Lote RPS (até 50 pedidos) e transmitir para a PBH, avançando os pedidos para a fase <strong>Emissão de Nota Fiscal</strong>.
+          Selecione um ou mais serviços marcados como <strong>Concluído</strong> na Agenda para gerar um único arquivo XML de Lote RPS (até 50 serviços) e transmitir para a PBH.
         </small>
       </div>
     </div>
 
-    {pedidosPendentes.length === 0 ? (
+    {servicosConcluidosPendentes.length === 0 ? (
       <p class="muted" style="font-size:13px;margin:6px 0">
-        Todos os pedidos ativos já possuem NFS-e autorizada ou não há pedidos pendentes no momento.
+        Nenhum serviço marcado como <strong>Concluído</strong> está pendente de NFS-e no momento. Marque os atendimentos como concluídos em <a href="/agendamentos">Agenda</a> para liberá-los aqui.
       </p>
     ) : (
       <form method="post">
@@ -326,49 +337,47 @@ const modoLabel: Record<string, string> = {
                 <th style="width:36px">
                   <input type="checkbox" id="chk-todos-lote" title="Selecionar todos" />
                 </th>
-                <th>Pedido</th>
+                <th>Agendamento</th>
+                <th>Serviço / Profissional</th>
                 <th>Cliente / Tomador</th>
-                <th>Fase Atual</th>
-                <th>Pagamento</th>
                 <th>Status NFS-e</th>
                 <th class="num">Valor Serviço</th>
               </tr>
             </thead>
             <tbody>
-              {pedidosPendentes.map((p: any) => {
-                const valServ = Math.max(0.01, Number(p.valor_total || 0) - Number(p.valor_frete || 0)) || Number(p.valor_total || 0);
-                return (
-                  <tr>
-                    <td>
-                      <input type="checkbox" class="chk-ped-lote" name="pedido_ids" value={p.id} />
-                    </td>
-                    <td>
-                      <a href={`/pedidos/${p.id}`}><strong>#{p.id}</strong></a>
-                      <div class="muted" style="font-size:11px">{String(p.criado_em || '').slice(0, 16)}</div>
-                    </td>
-                    <td>
-                      <strong>{p.cliente_nome}</strong>
-                      {p.cliente_doc && <div class="muted" style="font-size:11px">{p.cliente_doc}</div>}
-                    </td>
-                    <td><span class="tag off">{p.status}</span></td>
-                    <td>
-                      <span class={`tag ${p.pagamento_status === 'PAGO' ? 'ok' : 'f'}`}>
-                        {p.pagamento_status === 'PAGO' ? '✓ Pago' : '⏳ Pendente'}
+              {servicosConcluidosPendentes.map((a: any) => (
+                <tr>
+                  <td>
+                    <input type="checkbox" class="chk-ag-lote" name="agendamento_ids" value={a.id} />
+                  </td>
+                  <td>
+                    <a href={`/agendamentos?emitir_nfse=${a.id}#ag-${a.id}`}><strong>#{a.id}</strong></a>
+                    <div class="muted" style="font-size:11.5px">
+                      {formatDataBr(a.data)} · {a.hora_inicio}–{a.hora_fim}
+                    </div>
+                  </td>
+                  <td>
+                    <strong>{a.servico_nome}</strong>
+                    {a.profissional_nome && (
+                      <div class="muted" style="font-size:11.5px">👩‍⚕️ {a.profissional_nome}</div>
+                    )}
+                  </td>
+                  <td>
+                    <strong>{a.cliente_nome}</strong>
+                    {a.cliente_doc && <div class="muted" style="font-size:11px">{a.cliente_doc}</div>}
+                  </td>
+                  <td>
+                    {a.nfse_status ? (
+                      <span class={`tag ${a.nfse_status === 'REJEITADA' ? 'err' : 'f'}`}>
+                        {a.nfse_status} {a.nfse_rps_numero ? `(RPS ${a.nfse_rps_numero})` : ''}
                       </span>
-                    </td>
-                    <td>
-                      {p.nfse_status ? (
-                        <span class={`tag ${p.nfse_status === 'REJEITADA' ? 'err' : 'f'}`}>
-                          {p.nfse_status} {p.nfse_rps_numero ? `(RPS ${p.nfse_rps_numero})` : ''}
-                        </span>
-                      ) : (
-                        <span class="muted" style="font-size:12px">Não emitida</span>
-                      )}
-                    </td>
-                    <td class="num"><strong>{formatMoney(valServ)}</strong></td>
-                  </tr>
-                );
-              })}
+                    ) : (
+                      <span class="muted" style="font-size:12px">Aguardando emissão</span>
+                    )}
+                  </td>
+                  <td class="num"><strong>{formatMoney(a.preco)}</strong></td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>
@@ -376,7 +385,7 @@ const modoLabel: Record<string, string> = {
           <button
             type="submit"
             name="_acao"
-            value="transmitir_lote_pedidos"
+            value="transmitir_lote_agendamentos"
             style="background:#15803d;border-color:#15803d;font-weight:700"
           >
             🚀 Gerar e Transmitir Lote RPS Selecionado para a PBH
@@ -384,7 +393,7 @@ const modoLabel: Record<string, string> = {
           <button
             type="submit"
             name="_acao"
-            value="baixar_lote_pedidos"
+            value="baixar_lote_agendamentos"
             class="sec"
           >
             ⬇️ Baixar Arquivo XML do Lote RPS (sem transmitir)
@@ -418,12 +427,12 @@ const modoLabel: Record<string, string> = {
               <tr>
                 <td style="white-space:nowrap;font-size:12px">
                   <div><strong>#{t.id}</strong> · {String(t.criado_em || '').slice(0, 16)}</div>
-                  {t.pedidos_ids && (
+                  {t.agendamentos_ids && (
                     <div class="muted" style="font-size:11px">
-                      Pedido(s): {t.pedidos_ids.split(',').map((pid: string, idx: number) => (
+                      Agendamento(s): {String(t.agendamentos_ids).split(',').map((aid: string, idx: number) => (
                         <>
                           {idx > 0 && ', '}
-                          <a href={`/pedidos/${pid}`}>#{pid}</a>
+                          <a href={`/agendamentos?emitir_nfse=${aid}#ag-${aid}`}>#{aid}</a>
                         </>
                       ))}
                     </div>
@@ -477,7 +486,7 @@ const modoLabel: Record<string, string> = {
                       <form method="post" style="display:inline">
                         <input type="hidden" name="_acao" value="consultar_protocolo" />
                         <input type="hidden" name="protocolo" value={t.protocolo} />
-                        {t.pedido_id && <input type="hidden" name="pedido_id" value={t.pedido_id} />}
+                        {t.agendamento_id && <input type="hidden" name="agendamento_id" value={t.agendamento_id} />}
                         <button class="sec sm" title="Consultar status na PBH">🔄 Consultar</button>
                       </form>
                     )}
@@ -512,7 +521,7 @@ const modoLabel: Record<string, string> = {
     var chkAll = document.getElementById('chk-todos-lote');
     if (chkAll) {
       chkAll.addEventListener('change', function () {
-        var list = document.querySelectorAll('.chk-ped-lote');
+        var list = document.querySelectorAll('.chk-ag-lote');
         list.forEach(function (el) {
           el.checked = chkAll.checked;
         });

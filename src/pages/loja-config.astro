@@ -12,6 +12,7 @@ import {
 } from '../lib/empresa-service';
 import { onlyDigits, str } from '../lib/validate';
 import { testarConexaoTransmissorNfse } from '../lib/nfse-bh';
+import { testarStatusServicoSefaz, COD_UF_IBGE } from '../lib/nfe-sefaz';
 
 const u = Astro.locals.user!;
 const validColor = (c: string, def: string) => (/^#[0-9a-fA-F]{6}$/.test(c) ? c : def);
@@ -24,6 +25,8 @@ let msgInstagram = '';
 let instagramOk = false;
 let msgNfseTeste = '';
 let nfseTesteOk = false;
+let msgNfeTeste = '';
+let nfeTesteOk = false;
 
 let emp = await db()
   .prepare(
@@ -88,6 +91,52 @@ let emp = await db()
   )
   .bind(u.empresaId)
   .first<any>();
+
+const nfeCfgRow = await db()
+  .prepare(
+    `SELECT COALESCE(nfe_ativo, 0) AS nfe_ativo,
+            COALESCE(NULLIF(nfe_ambiente, ''), 'HOMOLOGACAO') AS nfe_ambiente,
+            COALESCE(NULLIF(nfe_modo_envio, ''), 'HOMOLOGACAO_SIMULADA') AS nfe_modo_envio,
+            COALESCE(NULLIF(nfe_uf, ''), 'MG') AS nfe_uf,
+            COALESCE(NULLIF(nfe_codigo_municipio, ''), '3106200') AS nfe_codigo_municipio,
+            COALESCE(NULLIF(nfe_municipio, ''), 'Belo Horizonte') AS nfe_municipio,
+            nfe_logradouro, nfe_numero, nfe_bairro, nfe_cep,
+            nfe_inscricao_estadual,
+            COALESCE(nfe_crt, 1) AS nfe_crt,
+            COALESCE(nfe_serie, 1) AS nfe_serie,
+            COALESCE(nfe_proximo_numero, 1) AS nfe_proximo_numero,
+            COALESCE(NULLIF(nfe_cfop_padrao, ''), '5102') AS nfe_cfop_padrao,
+            COALESCE(NULLIF(nfe_ncm_padrao, ''), '00000000') AS nfe_ncm_padrao,
+            COALESCE(NULLIF(nfe_csosn_padrao, ''), '102') AS nfe_csosn_padrao,
+            COALESCE(NULLIF(nfe_natureza_operacao, ''), 'VENDA DE MERCADORIA') AS nfe_natureza_operacao,
+            nfe_api_url, nfe_api_token
+       FROM empresa_nfe_config WHERE empresa_id = ?`,
+  )
+  .bind(u.empresaId)
+  .first<any>();
+emp = {
+  ...emp,
+  nfe_ativo: nfeCfgRow?.nfe_ativo ?? 0,
+  nfe_ambiente: nfeCfgRow?.nfe_ambiente ?? 'HOMOLOGACAO',
+  nfe_modo_envio: nfeCfgRow?.nfe_modo_envio ?? 'HOMOLOGACAO_SIMULADA',
+  nfe_uf: nfeCfgRow?.nfe_uf ?? 'MG',
+  nfe_codigo_municipio: nfeCfgRow?.nfe_codigo_municipio ?? '3106200',
+  nfe_municipio: nfeCfgRow?.nfe_municipio ?? 'Belo Horizonte',
+  nfe_logradouro: nfeCfgRow?.nfe_logradouro ?? '',
+  nfe_numero: nfeCfgRow?.nfe_numero ?? '',
+  nfe_bairro: nfeCfgRow?.nfe_bairro ?? '',
+  nfe_cep: nfeCfgRow?.nfe_cep ?? '',
+  nfe_inscricao_estadual: nfeCfgRow?.nfe_inscricao_estadual ?? '',
+  nfe_crt: nfeCfgRow?.nfe_crt ?? 1,
+  nfe_serie: nfeCfgRow?.nfe_serie ?? 1,
+  nfe_proximo_numero: nfeCfgRow?.nfe_proximo_numero ?? 1,
+  nfe_cfop_padrao: nfeCfgRow?.nfe_cfop_padrao ?? '5102',
+  nfe_ncm_padrao: nfeCfgRow?.nfe_ncm_padrao ?? '00000000',
+  nfe_csosn_padrao: nfeCfgRow?.nfe_csosn_padrao ?? '102',
+  nfe_natureza_operacao: nfeCfgRow?.nfe_natureza_operacao ?? 'VENDA DE MERCADORIA',
+  nfe_api_url: nfeCfgRow?.nfe_api_url ?? '',
+  nfe_api_token: nfeCfgRow?.nfe_api_token ?? '',
+};
 
 if (Astro.request.method === 'POST') {
   const f = await Astro.request.formData();
@@ -206,6 +255,39 @@ if (Astro.request.method === 'POST') {
   const nfseBhChavePem = removerCertNfse ? '' : str(f, 'nfse_bh_chave_pem', 40_000);
   const urlNfseLocalDev = !import.meta.env.PROD && /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(nfseBhApiUrl);
 
+  const nfeAtivo = f.get('nfe_ativo') ? 1 : 0;
+  const nfeAmbiente = f.get('nfe_ambiente') === 'PRODUCAO' ? 'PRODUCAO' : 'HOMOLOGACAO';
+  const rawModoNfe = String(f.get('nfe_modo_envio') ?? 'HOMOLOGACAO_SIMULADA');
+  const nfeModoEnvio = [
+    'HOMOLOGACAO_SIMULADA',
+    'PROXY_SEFAZ_MTLS',
+    'CF_MTLS_DIRETO',
+    'FOCUS_NFE',
+    'NUVEM_FISCAL',
+  ].includes(rawModoNfe)
+    ? rawModoNfe
+    : 'HOMOLOGACAO_SIMULADA';
+  const rawUfNfe = str(f, 'nfe_uf', 2).toUpperCase();
+  const nfeUf = COD_UF_IBGE[rawUfNfe] ? rawUfNfe : 'MG';
+  const nfeCodigoMunicipio = onlyDigits(str(f, 'nfe_codigo_municipio', 7)) || '3106200';
+  const nfeMunicipio = str(f, 'nfe_municipio', 60) || 'Belo Horizonte';
+  const nfeLogradouro = str(f, 'nfe_logradouro', 60);
+  const nfeNumero = str(f, 'nfe_numero', 20);
+  const nfeBairro = str(f, 'nfe_bairro', 60);
+  const nfeCep = onlyDigits(str(f, 'nfe_cep', 9)).slice(0, 8);
+  const nfeInscricaoEstadual = onlyDigits(str(f, 'nfe_inscricao_estadual', 20));
+  const rawCrt = Number(f.get('nfe_crt')) || 1;
+  const nfeCrt = [1, 2, 3].includes(rawCrt) ? rawCrt : 1;
+  const nfeSerie = Math.max(1, Math.min(999, Math.round(Number(f.get('nfe_serie')) || 1)));
+  const nfeProximoNumero = Math.max(1, Math.round(Number(f.get('nfe_proximo_numero')) || 1));
+  const nfeCfopPadrao = onlyDigits(str(f, 'nfe_cfop_padrao', 4)) || '5102';
+  const nfeNcmPadrao = onlyDigits(str(f, 'nfe_ncm_padrao', 8)).padEnd(8, '0').slice(0, 8) || '00000000';
+  const nfeCsosnPadrao = onlyDigits(str(f, 'nfe_csosn_padrao', 3)) || '102';
+  const nfeNaturezaOperacao = str(f, 'nfe_natureza_operacao', 60) || 'VENDA DE MERCADORIA';
+  const nfeApiUrl = str(f, 'nfe_api_url', 300);
+  const nfeApiToken = str(f, 'nfe_api_token', 300);
+  const urlNfeLocalDev = !import.meta.env.PROD && /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(nfeApiUrl);
+
   if (
     lojaLogo &&
     !/^(https:\/\/|data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$)/i.test(lojaLogo)
@@ -224,6 +306,8 @@ if (Astro.request.method === 'POST') {
     erro = 'A URL de Webhook de E-mail deve usar protocolo seguro https:// para um domínio público válido.';
   } else if (nfseBhApiUrl && !urlNfseLocalDev && !validarUrlExternaSegura(nfseBhApiUrl)) {
     erro = 'A URL do Gateway / Transmissor mTLS NFS-e BH deve usar protocolo seguro https:// para um domínio público válido.';
+  } else if (nfeApiUrl && !urlNfeLocalDev && !validarUrlExternaSegura(nfeApiUrl)) {
+    erro = 'A URL do Gateway / Transmissor mTLS NF-e (SEFAZ) deve usar protocolo seguro https:// para um domínio público válido.';
   } else {
     await db()
       .prepare(
@@ -322,6 +406,63 @@ if (Astro.request.method === 'POST') {
         u.empresaId,
       )
       .run();
+
+    await db()
+      .prepare(
+        `INSERT INTO empresa_nfe_config
+           (empresa_id, nfe_ativo, nfe_ambiente, nfe_modo_envio, nfe_uf,
+            nfe_codigo_municipio, nfe_municipio, nfe_logradouro, nfe_numero,
+            nfe_bairro, nfe_cep, nfe_inscricao_estadual, nfe_crt,
+            nfe_serie, nfe_proximo_numero, nfe_cfop_padrao, nfe_ncm_padrao,
+            nfe_csosn_padrao, nfe_natureza_operacao, nfe_api_url, nfe_api_token, atualizado_em)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(empresa_id) DO UPDATE SET
+            nfe_ativo = excluded.nfe_ativo,
+            nfe_ambiente = excluded.nfe_ambiente,
+            nfe_modo_envio = excluded.nfe_modo_envio,
+            nfe_uf = excluded.nfe_uf,
+            nfe_codigo_municipio = excluded.nfe_codigo_municipio,
+            nfe_municipio = excluded.nfe_municipio,
+            nfe_logradouro = excluded.nfe_logradouro,
+            nfe_numero = excluded.nfe_numero,
+            nfe_bairro = excluded.nfe_bairro,
+            nfe_cep = excluded.nfe_cep,
+            nfe_inscricao_estadual = excluded.nfe_inscricao_estadual,
+            nfe_crt = excluded.nfe_crt,
+            nfe_serie = excluded.nfe_serie,
+            nfe_proximo_numero = excluded.nfe_proximo_numero,
+            nfe_cfop_padrao = excluded.nfe_cfop_padrao,
+            nfe_ncm_padrao = excluded.nfe_ncm_padrao,
+            nfe_csosn_padrao = excluded.nfe_csosn_padrao,
+            nfe_natureza_operacao = excluded.nfe_natureza_operacao,
+            nfe_api_url = excluded.nfe_api_url,
+            nfe_api_token = excluded.nfe_api_token,
+            atualizado_em = datetime('now')`,
+      )
+      .bind(
+        u.empresaId,
+        nfeAtivo,
+        nfeAmbiente,
+        nfeModoEnvio,
+        nfeUf,
+        nfeCodigoMunicipio,
+        nfeMunicipio,
+        nfeLogradouro || null,
+        nfeNumero || null,
+        nfeBairro || null,
+        nfeCep || null,
+        nfeInscricaoEstadual || null,
+        nfeCrt,
+        nfeSerie,
+        nfeProximoNumero,
+        nfeCfopPadrao,
+        nfeNcmPadrao,
+        nfeCsosnPadrao,
+        nfeNaturezaOperacao,
+        nfeApiUrl || null,
+        nfeApiToken || null,
+      )
+      .run();
     emp = {
       ...emp,
       loja_nome: lojaNome,
@@ -393,6 +534,26 @@ if (Astro.request.method === 'POST') {
       nfse_bh_cert_pfx_b64: nfseBhCertPfxB64,
       nfse_bh_cert_senha: nfseBhCertSenha,
       nfse_bh_cert_nome: nfseBhCertNome,
+      nfe_ativo: nfeAtivo,
+      nfe_ambiente: nfeAmbiente,
+      nfe_modo_envio: nfeModoEnvio,
+      nfe_uf: nfeUf,
+      nfe_codigo_municipio: nfeCodigoMunicipio,
+      nfe_municipio: nfeMunicipio,
+      nfe_logradouro: nfeLogradouro,
+      nfe_numero: nfeNumero,
+      nfe_bairro: nfeBairro,
+      nfe_cep: nfeCep,
+      nfe_inscricao_estadual: nfeInscricaoEstadual,
+      nfe_crt: nfeCrt,
+      nfe_serie: nfeSerie,
+      nfe_proximo_numero: nfeProximoNumero,
+      nfe_cfop_padrao: nfeCfopPadrao,
+      nfe_ncm_padrao: nfeNcmPadrao,
+      nfe_csosn_padrao: nfeCsosnPadrao,
+      nfe_natureza_operacao: nfeNaturezaOperacao,
+      nfe_api_url: nfeApiUrl,
+      nfe_api_token: nfeApiToken,
     };
     ok = true;
 
@@ -400,6 +561,12 @@ if (Astro.request.method === 'POST') {
       const resNfse = await testarConexaoTransmissorNfse(db(), u.empresaId);
       nfseTesteOk = resNfse.ok;
       msgNfseTeste = resNfse.mensagem;
+    }
+
+    if (f.get('testar_status_sefaz') === '1') {
+      const resSefaz = await testarStatusServicoSefaz(db(), u.empresaId);
+      nfeTesteOk = resSefaz.ok;
+      msgNfeTeste = resSefaz.mensagem;
     }
 
     if (f.get('testar_email_resend') === '1') {
@@ -564,6 +731,7 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
   {msgEmailTeste && <div class={`msg ${emailTesteOk ? 'ok' : 'err'}`}>{msgEmailTeste}</div>}
   {msgInstagram && <div class={`msg ${instagramOk ? 'ok' : 'err'}`}>{msgInstagram}</div>}
   {msgNfseTeste && <div class={`msg ${nfseTesteOk ? 'ok' : 'err'}`}>{msgNfseTeste}</div>}
+  {msgNfeTeste && <div class={`msg ${nfeTesteOk ? 'ok' : 'err'}`}>{msgNfeTeste}</div>}
 
   <form method="post" id="form-loja">
     <div class="card cfg-card" style="border-left:4px solid #334155">
@@ -1268,6 +1436,77 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
       </div>
     </div>
 
+    <div class="card cfg-card" style="border-left:4px solid #059669">
+      <div class="cfg-head" role="button" tabindex="0" aria-expanded="false">
+        <h2 style="color:#047857">
+          🔐 Certificado Digital ICP-Brasil A1 (Usado na NF-e e na NFS-e)
+          {emp.nfse_bh_cert_pfx_b64 && (
+            <span class="tag" style="background:#dcfce7;color:#166534;font-size:11.5px;font-weight:700">
+              ✓ .PFX ({emp.nfse_bh_cert_nome || 'certificado.pfx'})
+            </span>
+          )}
+          {emp.nfse_bh_cert_pem && emp.nfse_bh_chave_pem && (
+            <span class="tag" style="background:#dcfce7;color:#166534;font-size:11.5px;font-weight:700">
+              ✓ PEM XMLDSig
+            </span>
+          )}
+        </h2>
+        <span class="cfg-toggle-hint"><span class="cfg-toggle-lbl">Clique para abrir</span> <span class="cfg-chevron">▼</span></span>
+      </div>
+      <div class="cfg-body">
+        <p class="muted" style="margin-top:8px;font-size:13px">
+          Cadastre aqui o <strong>Certificado Digital e-CNPJ A1</strong> da empresa. Ele é utilizado automaticamente tanto na emissão/transmissão de <strong>NF-e de Produtos (SEFAZ — Pedidos)</strong> quanto na <strong>NFS-e de Serviços (Prefeitura de BH — Agenda)</strong>.
+        </p>
+        <div class="grid">
+          <div class="c5">
+            <label>Enviar Certificado A1 (<code>.pfx</code> ou <code>.p12</code>)</label>
+            <input type="file" id="inp-file-pfx" accept=".pfx,.p12,application/x-pkcs12" />
+            <input type="hidden" name="nfse_bh_cert_pfx_b64" id="inp-pfx-b64" value="" />
+            <input type="hidden" name="nfse_bh_cert_nome" id="inp-pfx-nome" value="" />
+            <small id="lbl-pfx-status" class="muted" style="display:block;margin-top:3px">
+              {emp.nfse_bh_cert_pfx_b64 ? `Atual: ${emp.nfse_bh_cert_nome || 'certificado.pfx'} (selecione outro apenas para substituir)` : 'Nenhum arquivo .pfx/.p12 carregado.'}
+            </small>
+          </div>
+          <div class="c4">
+            <label>Senha do Certificado A1 (<code>.pfx</code> / <code>.p12</code>)</label>
+            <input
+              type="password"
+              name="nfse_bh_cert_senha"
+              value=""
+              placeholder={emp.nfse_bh_cert_senha ? '•••••••• (salva — digite apenas para trocar)' : 'Senha do arquivo .pfx'}
+            />
+          </div>
+          <div class="c3" style="display:flex;align-items:flex-end">
+            {(emp.nfse_bh_cert_pfx_b64 || emp.nfse_bh_cert_pem || emp.nfse_bh_chave_pem) && (
+              <label class="check" style="font-size:12.5px;color:#b91c1c;margin-bottom:8px">
+                <input type="checkbox" name="remover_cert_nfse" value="1" />
+                Remover certificado salvo
+              </label>
+            )}
+          </div>
+
+          <div class="c6">
+            <label>Certificado X.509 PEM (opcional — assinatura XMLDSig direta no Backoffice)</label>
+            <textarea
+              name="nfse_bh_cert_pem"
+              rows="3"
+              style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px"
+              placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"
+            >{emp.nfse_bh_cert_pem ?? ''}</textarea>
+          </div>
+          <div class="c6">
+            <label>Chave Privada RSA PEM sem senha (opcional — assinatura XMLDSig direta)</label>
+            <textarea
+              name="nfse_bh_chave_pem"
+              rows="3"
+              style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px"
+              placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"
+            >{emp.nfse_bh_chave_pem ?? ''}</textarea>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div class="card cfg-card" style="border-left:4px solid #0f766e">
       <div class="cfg-head" role="button" tabindex="0" aria-expanded="false">
         <h2 style="color:#0f766e">🏛️ Emissão de NFS-e — Prefeitura de Belo Horizonte (BHISS Digital · ABRASF 1.00)</h2>
@@ -1411,75 +1650,6 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
             />
           </div>
 
-          <div class="c12" style="margin-top:6px">
-            <div style="padding:14px 16px;background:#f8fafc;border:1.5px solid #99f6e4;border-radius:10px">
-              <div class="row" style="margin-bottom:8px;flex-wrap:wrap;gap:8px">
-                <strong style="color:#0f766e;font-size:14px">🔐 Certificado Digital ICP-Brasil A1 (Assinatura XMLDSig + mTLS PBH)</strong>
-                <span class="spacer"></span>
-                {emp.nfse_bh_cert_pfx_b64 && (
-                  <span class="tag" style="background:#dcfce7;color:#166534;font-weight:700">
-                    ✓ .PFX carregado ({emp.nfse_bh_cert_nome || 'certificado.pfx'})
-                  </span>
-                )}
-                {emp.nfse_bh_cert_pem && emp.nfse_bh_chave_pem && (
-                  <span class="tag" style="background:#dcfce7;color:#166534;font-weight:700">
-                    ✓ PEM (XMLDSig direto ativo)
-                  </span>
-                )}
-              </div>
-              <small class="muted" style="display:block;margin-bottom:10px">
-                Envie seu certificado A1 <strong><code>.pfx</code> / <code>.p12</code> + senha</strong> (usado pelo Transmissor mTLS <code>npm run nfse:transmissor</code>) e/ou informe o <strong>Certificado X.509 PEM + Chave Privada PEM</strong> para assinar o XML (XMLDSig RSA-SHA1) diretamente no Backoffice.
-              </small>
-              <div class="grid">
-                <div class="c5">
-                  <label>Enviar Certificado A1 (<code>.pfx</code> ou <code>.p12</code>)</label>
-                  <input type="file" id="inp-file-pfx" accept=".pfx,.p12,application/x-pkcs12" />
-                  <input type="hidden" name="nfse_bh_cert_pfx_b64" id="inp-pfx-b64" value="" />
-                  <input type="hidden" name="nfse_bh_cert_nome" id="inp-pfx-nome" value="" />
-                  <small id="lbl-pfx-status" class="muted" style="display:block;margin-top:3px">
-                    {emp.nfse_bh_cert_pfx_b64 ? `Atual: ${emp.nfse_bh_cert_nome || 'certificado.pfx'} (selecione outro apenas para substituir)` : 'Nenhum .pfx carregado.'}
-                  </small>
-                </div>
-                <div class="c4">
-                  <label>Senha do Certificado A1 (.pfx)</label>
-                  <input
-                    type="password"
-                    name="nfse_bh_cert_senha"
-                    value=""
-                    placeholder={emp.nfse_bh_cert_senha ? '•••••••• (salva — digite apenas para trocar)' : 'Senha do arquivo .pfx'}
-                  />
-                </div>
-                <div class="c3" style="display:flex;align-items:flex-end">
-                  {(emp.nfse_bh_cert_pfx_b64 || emp.nfse_bh_cert_pem || emp.nfse_bh_chave_pem) && (
-                    <label class="check" style="font-size:12.5px;color:#b91c1c;margin-bottom:8px">
-                      <input type="checkbox" name="remover_cert_nfse" value="1" />
-                      Remover certificado salvo
-                    </label>
-                  )}
-                </div>
-
-                <div class="c6">
-                  <label>Certificado X.509 PEM (opcional — assinatura XMLDSig direta)</label>
-                  <textarea
-                    name="nfse_bh_cert_pem"
-                    rows="3"
-                    style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px"
-                    placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----"
-                  >{emp.nfse_bh_cert_pem ?? ''}</textarea>
-                </div>
-                <div class="c6">
-                  <label>Chave Privada RSA PEM sem senha (opcional — assinatura XMLDSig direta)</label>
-                  <textarea
-                    name="nfse_bh_chave_pem"
-                    rows="3"
-                    style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px"
-                    placeholder="-----BEGIN PRIVATE KEY-----&#10;...&#10;-----END PRIVATE KEY-----"
-                  >{emp.nfse_bh_chave_pem ?? ''}</textarea>
-                </div>
-              </div>
-            </div>
-          </div>
-
           <div class="c12 row" style="gap:10px;align-items:center;flex-wrap:wrap">
             <button
               type="submit"
@@ -1491,6 +1661,181 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
               🔌 Salvar e Testar Conexão Transmissor PBH
             </button>
             <a class="btn sec sm" href="/nfse">📤 Abrir Central de Transmissão NFS-e (/nfse)</a>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card cfg-card" style="border-left:4px solid #1d4ed8">
+      <div class="cfg-head" role="button" tabindex="0" aria-expanded="false">
+        <h2 style="color:#1d4ed8">🧾 Nota Fiscal Eletrônica de Produtos (NF-e 4.00 · Modelo 55 · SEFAZ Homologação / Produção)</h2>
+        <span class="cfg-toggle-hint"><span class="cfg-toggle-lbl">Clique para abrir</span> <span class="cfg-chevron">▼</span></span>
+      </div>
+      <div class="cfg-body">
+        <p class="muted" style="margin-top:8px;font-size:13px">
+          Configure os dados fiscais da empresa para emitir <strong>NF-e de Produtos (Modelo 55 · Layout 4.00)</strong> diretamente na tela dos <strong>Pedidos</strong>, com modo completo de <strong>Homologação (testes SEFAZ sem valor fiscal)</strong> e <strong>Produção</strong>. O certificado digital A1 cadastrado no painel <strong>🔐 Certificado Digital ICP-Brasil A1</strong> acima é usado automaticamente.
+        </p>
+        <div class="grid">
+          <div class="c12">
+            <label
+              class="check"
+              style="font-size:14.5px;font-weight:700;color:#1e3a8a;padding:10px 12px;background:#eff6ff;border:1.5px solid #93c5fd;border-radius:8px"
+            >
+              <input type="checkbox" name="nfe_ativo" value="1" checked={Number(emp.nfe_ativo ?? 0) === 1} />
+              Habilitar emissão de NF-e (Produtos · Modelo 55) nos Pedidos
+            </label>
+          </div>
+
+          <div class="c4">
+            <label>Ambiente SEFAZ padrão</label>
+            <select name="nfe_ambiente">
+              <option value="HOMOLOGACAO" selected={(emp.nfe_ambiente || 'HOMOLOGACAO') === 'HOMOLOGACAO'}>
+                🧪 Homologação (Testes SEFAZ — tpAmb=2)
+              </option>
+              <option value="PRODUCAO" selected={emp.nfe_ambiente === 'PRODUCAO'}>
+                🏛️ Produção (Emissão Fiscal Real — tpAmb=1)
+              </option>
+            </select>
+          </div>
+
+          <div class="c5">
+            <label>Canal de Transmissão para a SEFAZ</label>
+            <select name="nfe_modo_envio">
+              <option value="HOMOLOGACAO_SIMULADA" selected={(emp.nfe_modo_envio || 'HOMOLOGACAO_SIMULADA') === 'HOMOLOGACAO_SIMULADA'}>
+                🧪 Gerar XML NF-e 4.00 + DANFE + Simulação Homologação
+              </option>
+              <option value="PROXY_SEFAZ_MTLS" selected={emp.nfe_modo_envio === 'PROXY_SEFAZ_MTLS'}>
+                🔐 Transmissor mTLS Próprio → SOAP 1.2 SEFAZ (npm run nfe:transmissor)
+              </option>
+              <option value="CF_MTLS_DIRETO" selected={emp.nfe_modo_envio === 'CF_MTLS_DIRETO'}>
+                ⚡ Cloudflare mTLS Direto → SOAP 1.2 SEFAZ (binding SEFAZ_MTLS)
+              </option>
+              <option value="FOCUS_NFE" selected={emp.nfe_modo_envio === 'FOCUS_NFE'}>
+                🔌 API Focus NFe (Homologação / Produção SEFAZ)
+              </option>
+              <option value="NUVEM_FISCAL" selected={emp.nfe_modo_envio === 'NUVEM_FISCAL'}>
+                ☁️ API Nuvem Fiscal (OAuth2 REST — Sandbox / Produção)
+              </option>
+            </select>
+          </div>
+
+          <div class="c3">
+            <label>UF Emitente (SEFAZ)</label>
+            <select name="nfe_uf">
+              {Object.keys(COD_UF_IBGE).map((ufSigla) => (
+                <option value={ufSigla} selected={(emp.nfe_uf || 'MG') === ufSigla}>
+                  {ufSigla} (cUF {COD_UF_IBGE[ufSigla]})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div class="c3">
+            <label>Inscrição Estadual (IE) *</label>
+            <input name="nfe_inscricao_estadual" value={emp.nfe_inscricao_estadual ?? ''} maxlength="20" placeholder="Somente números" />
+          </div>
+
+          <div class="c3">
+            <label>Regime Tributário (CRT)</label>
+            <select name="nfe_crt">
+              <option value="1" selected={Number(emp.nfe_crt ?? 1) === 1}>1 — Simples Nacional</option>
+              <option value="2" selected={Number(emp.nfe_crt) === 2}>2 — Simples Nacional (Excesso)</option>
+              <option value="3" selected={Number(emp.nfe_crt) === 3}>3 — Regime Normal (Lucro Presumido/Real)</option>
+            </select>
+          </div>
+
+          <div class="c2">
+            <label>Série NF-e</label>
+            <input type="number" name="nfe_serie" min="1" max="999" value={emp.nfe_serie ?? 1} />
+          </div>
+
+          <div class="c2">
+            <label>Próximo Nº NF-e</label>
+            <input type="number" name="nfe_proximo_numero" min="1" value={emp.nfe_proximo_numero ?? 1} />
+          </div>
+
+          <div class="c2">
+            <label>CFOP Padrão</label>
+            <input name="nfe_cfop_padrao" value={emp.nfe_cfop_padrao || '5102'} maxlength="4" placeholder="5102" />
+          </div>
+
+          <div class="c3">
+            <label>NCM Padrão (8 díg.)</label>
+            <input name="nfe_ncm_padrao" value={emp.nfe_ncm_padrao || '00000000'} maxlength="8" placeholder="Ex: 33079000" />
+          </div>
+
+          <div class="c2">
+            <label>CSOSN / CST</label>
+            <input name="nfe_csosn_padrao" value={emp.nfe_csosn_padrao || '102'} maxlength="3" placeholder="102" />
+          </div>
+
+          <div class="c4">
+            <label>Natureza da Operação</label>
+            <input name="nfe_natureza_operacao" value={emp.nfe_natureza_operacao || 'VENDA DE MERCADORIA'} maxlength="60" />
+          </div>
+
+          <div class="c3">
+            <label>Cód. IBGE Município</label>
+            <input name="nfe_codigo_municipio" value={emp.nfe_codigo_municipio || '3106200'} maxlength="7" placeholder="3106200" />
+          </div>
+
+          <div class="c4">
+            <label>Logradouro do Emitente</label>
+            <input name="nfe_logradouro" value={emp.nfe_logradouro ?? ''} maxlength="60" placeholder="Ex: Av. Afonso Pena" />
+          </div>
+
+          <div class="c2">
+            <label>Número</label>
+            <input name="nfe_numero" value={emp.nfe_numero ?? ''} maxlength="20" placeholder="1000" />
+          </div>
+
+          <div class="c2">
+            <label>Bairro</label>
+            <input name="nfe_bairro" value={emp.nfe_bairro ?? ''} maxlength="60" placeholder="Centro" />
+          </div>
+
+          <div class="c2">
+            <label>Município</label>
+            <input name="nfe_municipio" value={emp.nfe_municipio || 'Belo Horizonte'} maxlength="60" />
+          </div>
+
+          <div class="c2">
+            <label>CEP Emitente</label>
+            <input name="nfe_cep" value={emp.nfe_cep || emp.cep_origem || ''} maxlength="9" placeholder="30110000" />
+          </div>
+
+          <div class="c6">
+            <label>URL do Transmissor mTLS SEFAZ / Gateway (opcional)</label>
+            <input
+              name="nfe_api_url"
+              value={emp.nfe_api_url ?? ''}
+              placeholder="http://127.0.0.1:8790/transmitir ou https://homologacao.focusnfe.com.br"
+            />
+          </div>
+
+          <div class="c6">
+            <label>Token / API Key SEFAZ (ou <code>client_id:client_secret</code> Nuvem Fiscal)</label>
+            <input
+              type="password"
+              name="nfe_api_token"
+              value={emp.nfe_api_token ?? ''}
+              placeholder="Token de acesso do transmissor / gateway"
+            />
+          </div>
+
+          <div class="c12 row" style="gap:10px;align-items:center;flex-wrap:wrap">
+            <button
+              type="submit"
+              name="testar_status_sefaz"
+              value="1"
+              class="sec"
+              style="border-color:#1d4ed8;color:#1d4ed8;font-weight:700"
+            >
+              🔌 Salvar e Testar Status SEFAZ (NFeStatusServico4)
+            </button>
+            <span class="muted" style="font-size:12px">
+              Para transmitir direto à SEFAZ em Homologação com seu certificado A1 <code>.pfx</code>, rode <code>npm run nfe:transmissor</code>.
+            </span>
           </div>
         </div>
       </div>

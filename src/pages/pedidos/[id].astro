@@ -3,6 +3,12 @@ import Layout from '../../layouts/Layout.astro';
 import { db } from '../../lib/auth';
 import { enviarEmailStatusPedido, STATUS_PEDIDO_INFO } from '../../lib/email';
 import { gerarPayloadPixNubank, criarCheckoutNuPay, criarCheckoutInfinitePay } from '../../lib/empresa-service';
+import {
+  emitirNfePedido,
+  consultarStatusNfePedido,
+  cancelarNfePedido,
+  formatarChaveAcessoNfe,
+} from '../../lib/nfe-sefaz';
 import { formatDoc, formatMoney, formatQty, str } from '../../lib/validate';
 
 const u = Astro.locals.user!;
@@ -142,6 +148,57 @@ if (Astro.request.method === 'POST') {
     return Astro.redirect(`/pedidos/${id}?ok=nubank`);
   }
 
+  if (acao === 'emitir_nfe_pedido') {
+    const ambSel = f.get('nfe_ambiente_envio') === 'PRODUCAO' ? 'PRODUCAO' : 'HOMOLOGACAO';
+    const natOp = str(f, 'nfe_natureza_operacao', 60);
+    const cfopCustom = str(f, 'nfe_cfop', 4);
+    const infCplCustom = str(f, 'nfe_inf_cpl', 600);
+    try {
+      const resNfe = await emitirNfePedido(db(), {
+        empresaId: u.empresaId,
+        pedidoId: id,
+        ambienteOverride: ambSel,
+        naturezaOperacaoCustom: natOp || undefined,
+        cfopCustom: cfopCustom || undefined,
+        informacoesComplementaresCustom: infCplCustom || undefined,
+      });
+      if (resNfe.ok) {
+        return Astro.redirect(`/pedidos/${id}?ok=nfe`);
+      }
+      erro = resNfe.mensagem || 'Não foi possível emitir a NF-e para este pedido.';
+    } catch (e: any) {
+      erro = e?.message || 'Erro ao emitir NF-e.';
+    }
+  }
+
+  if (acao === 'consultar_nfe_pedido') {
+    try {
+      const resCons = await consultarStatusNfePedido(db(), {
+        empresaId: u.empresaId,
+        pedidoId: id,
+      });
+      if (resCons.ok) return Astro.redirect(`/pedidos/${id}?ok=nfe`);
+      erro = resCons.mensagem || 'Falha ao consultar NF-e na SEFAZ.';
+    } catch (e: any) {
+      erro = e?.message || 'Erro ao consultar NF-e na SEFAZ.';
+    }
+  }
+
+  if (acao === 'cancelar_nfe_pedido') {
+    const justif = str(f, 'nfe_justificativa_cancelamento', 255);
+    try {
+      const resCanc = await cancelarNfePedido(db(), {
+        empresaId: u.empresaId,
+        pedidoId: id,
+        justificativa: justif,
+      });
+      if (resCanc.ok) return Astro.redirect(`/pedidos/${id}?ok=nfe`);
+      erro = resCanc.mensagem || 'Falha ao cancelar NF-e na SEFAZ.';
+    } catch (e: any) {
+      erro = e?.message || 'Erro ao cancelar NF-e na SEFAZ.';
+    }
+  }
+
   const novoStatus = String(f.get('status') ?? '');
 
   if (['novo', 'separacao', 'entregue', 'cancelado'].includes(novoStatus) && novoStatus !== pedido.status) {
@@ -267,12 +324,22 @@ if (Astro.request.method === 'POST') {
 
 const cfgPag = await db()
   .prepare(
-    `SELECT COALESCE(NULLIF(pix_instituicao, ''), 'Nubank') AS pix_instituicao,
-            COALESCE(nubank_link_ativo, 1) AS nubank_link_ativo
-       FROM empresas WHERE id = ?`,
+    `SELECT COALESCE(NULLIF(e.pix_instituicao, ''), 'Nubank') AS pix_instituicao,
+            COALESCE(e.nubank_link_ativo, 1) AS nubank_link_ativo,
+            COALESCE(nc.nfe_ativo, 0) AS nfe_ativo,
+            COALESCE(NULLIF(nc.nfe_ambiente, ''), 'HOMOLOGACAO') AS nfe_ambiente,
+            COALESCE(NULLIF(nc.nfe_modo_envio, ''), 'HOMOLOGACAO_SIMULADA') AS nfe_modo_envio,
+            COALESCE(NULLIF(nc.nfe_uf, ''), 'MG') AS nfe_uf,
+            COALESCE(nc.nfe_serie, 1) AS nfe_serie,
+            COALESCE(nc.nfe_proximo_numero, 1) AS nfe_proximo_numero,
+            COALESCE(NULLIF(nc.nfe_cfop_padrao, ''), '5102') AS nfe_cfop_padrao,
+            COALESCE(NULLIF(nc.nfe_natureza_operacao, ''), 'VENDA DE MERCADORIA') AS nfe_natureza_operacao
+       FROM empresas e
+       LEFT JOIN empresa_nfe_config nc ON nc.empresa_id = e.id
+      WHERE e.id = ?`,
   )
   .bind(u.empresaId)
-  .first<{ pix_instituicao: string; nubank_link_ativo: number }>();
+  .first<any>();
 const pixInstituicao = cfgPag?.pix_instituicao || 'Nubank';
 const nubankLinkAtivo = (cfgPag?.nubank_link_ativo ?? 1) === 1;
 
@@ -324,6 +391,12 @@ const vaiPagarNaRetirada =
   {ok === 'nubank' && (
     <div class="msg ok">
       💠 Dados de Pagamento por PIX ({pixInstituicao}) e Links de Cobrança atualizados com sucesso! O cliente já pode visualizar em "Meus Pedidos".
+    </div>
+  )}
+  {ok === 'nfe' && (
+    <div class="msg ok">
+      🧾 NF-e (Modelo 55 · SEFAZ {pedido.nfe_ambiente === 'PRODUCAO' ? 'Produção' : 'Homologação'}) atualizada com sucesso!
+      {pedido.nfe_numero && <strong> Nº {pedido.nfe_numero} / Série {pedido.nfe_serie || 1}</strong>}
     </div>
   )}
   {ok === 'status' && emailFlag === 'enviado' && (
@@ -444,6 +517,157 @@ const vaiPagarNaRetirada =
         <button style="width:100%">Atualizar situação</button>
       </form>
     </div>
+  </div>
+
+  <!-- Painel de Emissão de Nota Fiscal Eletrônica de Produtos (NF-e 4.00 · Modelo 55 · SEFAZ Homologação/Produção) -->
+  <div class="card" style="border-left:4px solid #1d4ed8" id="painel-nfe-sefaz">
+    <div class="row" style="margin-bottom:10px;flex-wrap:wrap;gap:8px">
+      <div>
+        <h2 style="margin:0;color:#1d4ed8">🧾 Nota Fiscal Eletrônica de Produtos (NF-e 4.00 · Modelo 55 · SEFAZ {cfgPag?.nfe_uf || 'MG'})</h2>
+        <small class="muted">
+          Gera o XML oficial NF-e 4.00 com os produtos, NCM, valores, frete e destinatário deste pedido. Suporta testes em <strong>Homologação (tpAmb=2)</strong> e emissão em <strong>Produção (tpAmb=1)</strong>.
+        </small>
+      </div>
+      <span class="spacer"></span>
+      {pedido.nfe_status === 'AUTORIZADA' ? (
+        <span class="tag" style="background:#dcfce7;color:#166534;font-weight:800">
+          ✓ NF-e Autorizada Nº {pedido.nfe_numero} {pedido.nfe_ambiente === 'HOMOLOGACAO' ? '(HOMOLOGAÇÃO)' : ''}
+        </span>
+      ) : pedido.nfe_status === 'PROCESSANDO' ? (
+        <span class="tag f" style="font-weight:800">⏳ Em processamento na SEFAZ</span>
+      ) : pedido.nfe_status === 'CANCELADA' ? (
+        <span class="tag off">✕ NF-e Cancelada</span>
+      ) : pedido.nfe_status === 'REJEITADA' ? (
+        <span class="tag" style="background:#fee2e2;color:#b91c1c;font-weight:800">✕ Rejeitada SEFAZ</span>
+      ) : (
+        <span class="tag off">Não emitida</span>
+      )}
+    </div>
+
+    {pedido.nfe_mensagem && (
+      <div class={`msg ${pedido.nfe_status === 'REJEITADA' ? 'err' : 'ok'}`} style="margin-bottom:12px;font-size:13px">
+        {pedido.nfe_mensagem}
+      </div>
+    )}
+
+    {(pedido.nfe_chave_acesso || pedido.nfe_numero) && (
+      <div style="padding:12px 14px;background:#eff6ff;border:1px solid #bfdbfe;border-radius:10px;margin-bottom:12px;font-size:13px">
+        {pedido.nfe_ambiente === 'HOMOLOGACAO' && (
+          <div style="margin-bottom:8px;padding:6px 10px;background:#fef3c7;border:1px dashed #d97706;border-radius:6px;color:#92400e;font-weight:700;font-size:12px">
+            🧪 EMITIDA EM AMBIENTE DE HOMOLOGAÇÃO (TESTES SEFAZ — SEM VALOR FISCAL)
+          </div>
+        )}
+        <div class="row" style="gap:18px;flex-wrap:wrap">
+          {pedido.nfe_numero && (
+            <div><strong>Nº NF-e:</strong> <span style="color:#1d4ed8;font-weight:800">{String(pedido.nfe_numero).padStart(9, '0')}</span> · Série {pedido.nfe_serie || 1}</div>
+          )}
+          {pedido.nfe_protocolo && (
+            <div><strong>Protocolo SEFAZ:</strong> <code>{pedido.nfe_protocolo}</code></div>
+          )}
+          {pedido.nfe_emitida_em && <div class="muted">Emitida em: {pedido.nfe_emitida_em}</div>}
+        </div>
+        {pedido.nfe_chave_acesso && (
+          <div style="margin-top:6px;font-size:12.5px">
+            <strong>Chave de Acesso (44 díg.):</strong>{' '}
+            <code style="font-size:12.5px;background:#fff;padding:2px 6px;border-radius:4px;border:1px solid #cbd5e1">
+              {formatarChaveAcessoNfe(pedido.nfe_chave_acesso)}
+            </code>
+          </div>
+        )}
+        <div class="row" style="gap:8px;margin-top:10px;flex-wrap:wrap">
+          <a href={`/api/nfe-xml?pedido=${pedido.id}&tipo=danfe`} target="_blank" rel="noopener" class="btn sm" style="background:#1d4ed8;border-color:#1d4ed8">
+            🖨️ Visualizar / Imprimir DANFE ↗
+          </a>
+          {pedido.nfe_xml_envio && (
+            <a href={`/api/nfe-xml?pedido=${pedido.id}&tipo=envio`} class="btn sec sm">
+              ⬇️ Baixar XML NF-e (Envio)
+            </a>
+          )}
+          {pedido.nfe_xml_retorno && (
+            <a href={`/api/nfe-xml?pedido=${pedido.id}&tipo=retorno`} class="btn sec sm">
+              ⬇️ Baixar XML Retorno (nfeProc)
+            </a>
+          )}
+          <form method="post" style="display:inline;margin:0">
+            <input type="hidden" name="_acao" value="consultar_nfe_pedido" />
+            <button class="sec sm">🔄 Consultar Status SEFAZ</button>
+          </form>
+        </div>
+      </div>
+    )}
+
+    <form method="post" class="grid">
+      <input type="hidden" name="_acao" value="emitir_nfe_pedido" />
+
+      <div class="c4">
+        <label>Ambiente de Emissão SEFAZ</label>
+        <select name="nfe_ambiente_envio">
+          <option value="HOMOLOGACAO" selected={(cfgPag?.nfe_ambiente || 'HOMOLOGACAO') === 'HOMOLOGACAO'}>
+            🧪 Homologação (Testes — tpAmb=2, sem valor fiscal)
+          </option>
+          <option value="PRODUCAO" selected={cfgPag?.nfe_ambiente === 'PRODUCAO'}>
+            🏛️ Produção (Emissão Fiscal Real — tpAmb=1)
+          </option>
+        </select>
+      </div>
+      <div class="c5">
+        <label>Natureza da Operação</label>
+        <input name="nfe_natureza_operacao" value={cfgPag?.nfe_natureza_operacao || 'VENDA DE MERCADORIA'} maxlength="60" />
+      </div>
+      <div class="c3">
+        <label>CFOP Padrão (auto 6xxx fora UF)</label>
+        <input name="nfe_cfop" value={cfgPag?.nfe_cfop_padrao || '5102'} maxlength="4" />
+      </div>
+
+      <div class="c12">
+        <label>Informações Complementares da NF-e (opcional)</label>
+        <input name="nfe_inf_cpl" placeholder="Ex: Pedido entregue via transportadora / observações fiscais" maxlength="600" />
+      </div>
+
+      <div class="c12 row" style="gap:10px;flex-wrap:wrap;align-items:center">
+        <button
+          style="background:#1d4ed8;border-color:#1d4ed8;font-weight:700"
+          disabled={pedido.status === 'cancelado'}
+        >
+          🧾 {pedido.nfe_numero ? 'Emitir Nova NF-e (Novo Nº)' : 'Emitir NF-e deste Pedido'}
+        </button>
+        <span class="muted" style="font-size:12px">
+          Canal: <strong>{cfgPag?.nfe_modo_envio || 'HOMOLOGACAO_SIMULADA'}</strong> ·
+          UF: <strong>{cfgPag?.nfe_uf || 'MG'}</strong> ·
+          Próx. NF-e: <strong>{cfgPag?.nfe_proximo_numero ?? 1} / Série {cfgPag?.nfe_serie ?? 1}</strong>
+        </span>
+        <span class="spacer"></span>
+        {u.perfil === 'admin' && (
+          <a class="btn sec sm" href="/loja-config">⚙️ Configurar NF-e / Certificado SEFAZ</a>
+        )}
+      </div>
+    </form>
+
+    {pedido.nfe_chave_acesso && pedido.nfe_status !== 'CANCELADA' && (
+      <details style="margin-top:10px;border-top:1px solid #e2e8f0;padding-top:10px">
+        <summary style="cursor:pointer;font-size:12.5px;font-weight:700;color:#b91c1c">
+          ✕ Cancelar NF-e na SEFAZ (Evento 110111)
+        </summary>
+        <form method="post" class="grid" style="margin-top:10px">
+          <input type="hidden" name="_acao" value="cancelar_nfe_pedido" />
+          <div class="c9">
+            <label>Justificativa do Cancelamento (mínimo 15 caracteres — regra SEFAZ) *</label>
+            <input
+              name="nfe_justificativa_cancelamento"
+              minlength="15"
+              maxlength="255"
+              required
+              placeholder="Ex: Cancelamento realizado devido a erro de emissão ou desistência do cliente"
+            />
+          </div>
+          <div class="c3" style="display:flex;align-items:flex-end">
+            <button class="sec" style="width:100%;border-color:#dc2626;color:#dc2626;font-weight:700">
+              Cancelar NF-e
+            </button>
+          </div>
+        </form>
+      </details>
+    )}
   </div>
 
   <div class="card" style="border-left:4px solid #820ad1">

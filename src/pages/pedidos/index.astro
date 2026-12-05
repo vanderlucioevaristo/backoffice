@@ -82,6 +82,7 @@ const { results } = await db()
             p.frete_modalidade, p.forma_pagamento,
             COALESCE(p.pagamento_status, 'PENDENTE') AS pagamento_status,
             COALESCE(p.pagar_na_retirada, 0) AS pagar_na_retirada,
+            p.nfe_status, p.nfe_ambiente, p.nfe_numero, p.nfe_serie,
             COALESCE(p.visto_admin, 1) AS visto_admin,
             c.id AS cliente_id, c.nome AS cliente_nome, c.documento AS cliente_doc,
             COALESCE(c.celular, c.telefone) AS cliente_fone,
@@ -240,6 +241,23 @@ const statusLabel: Record<string, { txt: string; cls: string }> = {
                 >
                   {st.txt}
                 </span>
+                {r.nfe_numero && (
+                  <div style="margin-top:3px">
+                    <span
+                      class="tag"
+                      style={
+                        r.nfe_status === 'CANCELADA'
+                          ? 'background:#e5e7eb;color:#4b5563;font-size:11px'
+                          : r.nfe_ambiente === 'HOMOLOGACAO'
+                            ? 'background:#fef3c7;color:#92400e;font-size:11px;font-weight:700'
+                            : 'background:#dbeafe;color:#1d4ed8;font-size:11px;font-weight:700'
+                      }
+                      title={`NF-e Nº ${r.nfe_numero} / Série ${r.nfe_serie || 1} (${r.nfe_ambiente || 'HOMOLOGACAO'}) — ${r.nfe_status || ''}`}
+                    >
+                      🧾 NF-e #{r.nfe_numero}{r.nfe_ambiente === 'HOMOLOGACAO' ? ' (HOM)' : ''}{r.nfe_status === 'CANCELADA' ? ' ✕' : ''}
+                    </span>
+                  </div>
+                )}
               </td>
               <td><a href={`/pedidos/${r.id}`}>Abrir →</a></td>
             </tr>

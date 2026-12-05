@@ -58,6 +58,16 @@ import {
   cancelarNfseBeloHorizonte,
 } from '../src/lib/nfse-bh.ts';
 import { assinarXmlAbrasfBhiss } from '../src/lib/nfse-xml-sign.ts';
+import {
+  gerarChaveAcessoNfe,
+  calcularDvChaveNfe,
+  gerarXmlNfe400,
+  decodificarRetornoSefazNfe,
+  emitirNfePedido,
+  consultarStatusNfePedido,
+  cancelarNfePedido,
+  gerarHtmlDanfeNfe,
+} from '../src/lib/nfe-sefaz.ts';
 
 /**
  * Cria um adaptador compatível com D1Database sobre um arquivo SQLite temporário vazio
@@ -1311,5 +1321,170 @@ describe('Cadastro de Empresa com Usuário (Banco Temporário Isolado)', () => {
     const dec = decodificarRetornoSoapBhiss(soapExemplo);
     assert.equal(dec.nfseNumero, '202600000000777');
     assert.equal(dec.codigoVerificacao, 'ABCD1234');
+  });
+
+  test('NF-e 4.00 (Modelo 55 SEFAZ) nos Pedidos: chave 44 dígitos, homologação (tpAmb=2), assinatura XMLDSig, DANFE, consulta e cancelamento', async () => {
+    const cad = await registrarEmpresaComUsuario(ctx.d1, {
+      codigo: 'emp-nfe-hom',
+      razao: 'COMERCIO MINAS PRODUTOS LTDA',
+      nome: 'Fiscal NFe',
+      login: 'fiscalnfe',
+      senha: 'SenhaForte123!',
+    });
+    assert.equal(cad.ok, true);
+    const empId = cad.empresaId!;
+
+    const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const privatePem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    const certPem = `-----BEGIN CERTIFICATE-----\n${Buffer.from('CERT-A1-NFE-TESTE').toString('base64')}\n-----END CERTIFICATE-----`;
+
+    await ctx.d1
+      .prepare(
+        `UPDATE empresas
+            SET cnpj = '65491970000182',
+                nfse_bh_cert_pem = ?,
+                nfse_bh_chave_pem = ?
+          WHERE id = ?`,
+      )
+      .bind(certPem, privatePem, empId)
+      .run();
+
+    await ctx.d1
+      .prepare(
+        `INSERT INTO empresa_nfe_config
+           (empresa_id, nfe_ativo, nfe_ambiente, nfe_modo_envio, nfe_uf,
+            nfe_inscricao_estadual, nfe_serie, nfe_proximo_numero, nfe_cfop_padrao, nfe_ncm_padrao)
+         VALUES (?, 1, 'HOMOLOGACAO', 'HOMOLOGACAO_SIMULADA', 'MG', '0012345670089', 1, 100, '5102', '33079000')`,
+      )
+      .bind(empId)
+      .run();
+
+    // 1. Valida geração da Chave de Acesso de 44 dígitos + Dígito Verificador Módulo 11
+    const ch = gerarChaveAcessoNfe({
+      uf: 'MG',
+      anoMesAamm: '2612',
+      cnpjEmitente: '65491970000182',
+      serie: 1,
+      numero: 100,
+      cNF: '12345678',
+    });
+    assert.equal(ch.chave.length, 44);
+    assert.equal(ch.chave.slice(0, 2), '31'); // MG
+    assert.equal(ch.cDV, calcularDvChaveNfe(ch.chave.slice(0, 43)));
+
+    // 2. Valida XML NF-e 4.00 em Homologação (tpAmb=2) e ajuste automático de CFOP interestadual (MG -> SP: 5102 -> 6102)
+    const cliSp = await ctx.d1
+      .prepare(
+        `INSERT INTO parceiros (empresa_id, tipo_pessoa, eh_cliente, nome, documento, logradouro, numero, bairro, cidade, uf, cep, ativo)
+         VALUES (?, 'F', 1, 'Comprador Teste SP', '52998224725', 'Av Paulista', '100', 'Bela Vista', 'Sao Paulo', 'SP', '01310000', 1) RETURNING id`,
+      )
+      .bind(empId)
+      .first<{ id: number }>();
+
+    const prod = await ctx.d1
+      .prepare(
+        `INSERT INTO produtos (empresa_id, codigo, nome, ncm, unidade, preco_venda, estoque_atual, ativo)
+         VALUES (?, 'PROD-01', 'Ração Premium 10kg', '23091000', 'UN', 120.00, 50, 1) RETURNING id`,
+      )
+      .bind(empId)
+      .first<{ id: number }>();
+
+    const ped = await ctx.d1
+      .prepare(
+        `INSERT INTO loja_pedidos (empresa_id, parceiro_id, valor_total, valor_frete, valor_desconto, status, pagamento_status, forma_pagamento)
+         VALUES (?, ?, 255.00, 25.00, 10.00, 'separacao', 'PAGO', 'PIX_NUBANK') RETURNING id`,
+      )
+      .bind(empId, cliSp!.id)
+      .first<{ id: number }>();
+
+    await ctx.d1
+      .prepare(
+        `INSERT INTO loja_pedidos_itens (empresa_id, pedido_id, produto_id, quantidade, preco_unitario, subtotal)
+         VALUES (?, ?, ?, 2, 120.00, 240.00)`,
+      )
+      .bind(empId, ped!.id, prod!.id)
+      .run();
+
+    const resNfe = await emitirNfePedido(ctx.d1, {
+      empresaId: empId,
+      pedidoId: ped!.id,
+      ambienteOverride: 'HOMOLOGACAO',
+    });
+    assert.equal(resNfe.ok, true);
+    assert.equal(resNfe.status, 'AUTORIZADA');
+    assert.equal(resNfe.ambiente, 'HOMOLOGACAO');
+    assert.equal(resNfe.numero, 100);
+    assert.equal(resNfe.chaveAcesso.length, 44);
+    assert.equal(resNfe.assinado, true);
+    assert.ok(resNfe.xmlEnvio.includes('<tpAmb>2</tpAmb>'));
+    assert.ok(resNfe.xmlEnvio.includes('NF-E EMITIDA EM AMBIENTE DE HOMOLOGACAO - SEM VALOR FISCAL'));
+    assert.ok(resNfe.xmlEnvio.includes('<CFOP>6102</CFOP>')); // MG -> SP
+    assert.ok(resNfe.xmlEnvio.includes('<NCM>23091000</NCM>'));
+    assert.ok(resNfe.xmlEnvio.includes('<vNF>255.00</vNF>'));
+
+    // Verifica criptograficamente a assinatura XMLDSig de <infNFe>
+    const sigMatch = /<SignedInfo>([\s\S]*?)<\/SignedInfo><SignatureValue>([^<]+)<\/SignatureValue>/.exec(
+      resNfe.xmlEnvio,
+    );
+    assert.ok(sigMatch);
+    const signedInfoCanon = `<SignedInfo xmlns="http://www.w3.org/2000/09/xmldsig#">${sigMatch[1]}</SignedInfo>`;
+    const sigOk = crypto.verify(
+      'RSA-SHA1',
+      Buffer.from(signedInfoCanon, 'utf8'),
+      publicKey,
+      Buffer.from(sigMatch[2], 'base64'),
+    );
+    assert.equal(sigOk, true);
+
+    // Próximo nº NF-e avançou de 100 para 101
+    const proxNfe = await ctx.d1
+      .prepare('SELECT nfe_proximo_numero FROM empresa_nfe_config WHERE empresa_id = ?')
+      .bind(empId)
+      .first<number>('nfe_proximo_numero');
+    assert.equal(proxNfe, 101);
+
+    // Consulta status e DANFE (com tarja de Homologação)
+    const cons = await consultarStatusNfePedido(ctx.d1, { empresaId: empId, pedidoId: ped!.id });
+    assert.equal(cons.ok, true);
+    assert.equal(cons.status, 'AUTORIZADA');
+
+    const danfeHtml = gerarHtmlDanfeNfe({
+      empresa: { razao_social: 'COMERCIO MINAS PRODUTOS LTDA', cnpj: '65491970000182', nfe_uf: 'MG' },
+      pedido: {
+        id: ped!.id,
+        nfe_numero: 100,
+        nfe_serie: 1,
+        nfe_ambiente: 'HOMOLOGACAO',
+        nfe_chave_acesso: resNfe.chaveAcesso,
+        nfe_protocolo: resNfe.protocolo,
+        nfe_status: 'AUTORIZADA',
+        valor_total: 255,
+        valor_frete: 25,
+        valor_desconto: 10,
+        cliente_nome: 'Comprador Teste SP',
+      },
+      itens: [{ produto_nome: 'Ração Premium 10kg', quantidade: 2, preco_unitario: 120, subtotal: 240, ncm: '23091000' }],
+    });
+    assert.ok(danfeHtml.includes('AMBIENTE DE HOMOLOGAÇÃO'));
+
+    // Cancelamento exige >= 15 caracteres (regra SEFAZ)
+    await assert.rejects(
+      () => cancelarNfePedido(ctx.d1, { empresaId: empId, pedidoId: ped!.id, justificativa: 'curto' }),
+      /15 caracteres/i,
+    );
+    const canc = await cancelarNfePedido(ctx.d1, {
+      empresaId: empId,
+      pedidoId: ped!.id,
+      justificativa: 'Cancelamento de teste em ambiente de homologação SEFAZ',
+    });
+    assert.equal(canc.ok, true);
+
+    // Decodificador de retorno SOAP SEFAZ 4.00
+    const retSefaz = decodificarRetornoSefazNfe(
+      '<retEnviNFe><cStat>104</cStat><protNFe><infProt><cStat>100</cStat><xMotivo>Autorizado o uso da NF-e</xMotivo><nProt>131260000123456</nProt></infProt></protNFe></retEnviNFe>',
+    );
+    assert.equal(retSefaz.autorizada, true);
+    assert.equal(retSefaz.cStat, '100');
+    assert.equal(retSefaz.nProt, '131260000123456');
   });
 });

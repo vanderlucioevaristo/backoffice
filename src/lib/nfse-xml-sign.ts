@@ -277,6 +277,30 @@ export async function assinarXmlAbrasfBhiss(
     totalAssinaturas += 1;
   }
 
+  // 4. Assina <infNFe Id="NFe..."> (NF-e 4.00 SEFAZ)
+  const infNfeRe = /<infNFe\b[^>]*\bId="([^"]+)"[^>]*>[\s\S]*?<\/infNFe>/;
+  const infNfeMatch = infNfeRe.exec(xmlAtual);
+  if (infNfeMatch) {
+    const fullInfNfe = infNfeMatch[0];
+    const refId = infNfeMatch[1];
+    const sigXml = await gerarBlocoSignatureXml(fullInfNfe, refId, inheritedNs, privateKey, certBase64);
+    const idx = infNfeMatch.index;
+    xmlAtual = xmlAtual.slice(0, idx) + fullInfNfe + sigXml + xmlAtual.slice(idx + fullInfNfe.length);
+    totalAssinaturas += 1;
+  }
+
+  // 5. Assina <infEvento Id="ID..."> (Eventos SEFAZ NF-e 4.00: Cancelamento, CC-e, etc.)
+  const infEvRe = /<infEvento\b[^>]*\bId="([^"]+)"[^>]*>[\s\S]*?<\/infEvento>/;
+  const infEvMatch = infEvRe.exec(xmlAtual);
+  if (infEvMatch) {
+    const fullInfEv = infEvMatch[0];
+    const refId = infEvMatch[1];
+    const sigXml = await gerarBlocoSignatureXml(fullInfEv, refId, inheritedNs, privateKey, certBase64);
+    const idx = infEvMatch.index;
+    xmlAtual = xmlAtual.slice(0, idx) + fullInfEv + sigXml + xmlAtual.slice(idx + fullInfEv.length);
+    totalAssinaturas += 1;
+  }
+
   return {
     xmlAssinado: xmlAtual,
     assinaturasAplicadas: totalAssinaturas,

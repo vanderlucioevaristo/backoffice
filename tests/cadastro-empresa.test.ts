@@ -1487,4 +1487,466 @@ describe('Cadastro de Empresa com Usuário (Banco Temporário Isolado)', () => {
     assert.equal(retSefaz.cStat, '100');
     assert.equal(retSefaz.nProt, '131260000123456');
   });
+
+  test('NFS-e Belo Horizonte em homologação simulada: emite, grava histórico de emissão e transmissão, atualiza agendamento e incrementa o RPS', async () => {
+    const cad = await registrarEmpresaComUsuario(ctx.d1, {
+      codigo: 'emp-nfse-homolog',
+      razao: 'SERVICOS HOMOLOGACAO LTDA',
+      fantasia: 'Serviços Homolog',
+      cnpj: '65.491.970/0001-82',
+      nome: 'Gestor Fiscal',
+      login: 'gestorfiscal',
+      senha: 'SenhaForte123!',
+    });
+    assert.equal(cad.ok, true);
+    const empId = cad.empresaId!;
+
+    await ctx.d1
+      .prepare(
+        `UPDATE empresas
+            SET nfse_bh_ativo = 1,
+                nfse_bh_ambiente = 'HOMOLOGACAO',
+                nfse_bh_modo_envio = 'HOMOLOGACAO_SIMULADA',
+                nfse_bh_inscricao_municipal = '01234560015',
+                nfse_bh_item_lista_servico = '14.01',
+                nfse_bh_codigo_tributacao = '140100188',
+                nfse_bh_aliquota_iss = 2.0,
+                nfse_bh_serie_rps = 'RPS',
+                nfse_bh_proximo_rps = 1
+          WHERE id = ?`,
+      )
+      .bind(empId)
+      .run();
+
+    const cli = await ctx.d1
+      .prepare(
+        `INSERT INTO parceiros (empresa_id, tipo_pessoa, eh_cliente, nome, documento, email, celular, cep, logradouro, numero, bairro, cidade, uf, ativo)
+         VALUES (?, 'F', 1, 'Maria Cliente Homolog', '52998224725', 'maria@cliente.com', '31999998888', '30130010', 'Av Afonso Pena', '1000', 'Centro', 'Belo Horizonte', 'MG', 1)
+         RETURNING id`,
+      )
+      .bind(empId)
+      .first<{ id: number }>();
+    assert.ok(cli?.id);
+
+    const srv = await criarServico(ctx.d1, empId, {
+      nome: 'Consultoria em TI',
+      descricao: 'Hora de consultoria especializada',
+      duracaoMinutos: 60,
+      preco: 250,
+    });
+
+    const ag1 = await ctx.d1
+      .prepare(
+        `INSERT INTO agendamentos (empresa_id, parceiro_id, servico_id, data, hora_inicio, hora_fim, duracao_minutos, preco, status, observacoes)
+         VALUES (?, ?, ?, '2026-12-05', '09:00', '10:00', 60, 250.00, 'CONCLUIDO', 'Atendimento remoto')
+         RETURNING id`,
+      )
+      .bind(empId, cli!.id, srv.id)
+      .first<{ id: number }>();
+    assert.ok(ag1?.id);
+
+    const antesRps = await ctx.d1
+      .prepare('SELECT nfse_bh_proximo_rps FROM empresas WHERE id = ?')
+      .bind(empId)
+      .first<number>('nfse_bh_proximo_rps');
+    assert.equal(antesRps, 1);
+
+    const res = await emitirNfseAgendamentoBeloHorizonte(ctx.d1, {
+      empresaId: empId,
+      agendamentoId: ag1!.id,
+    });
+
+    // Resultado da emissão simulada em homologação
+    const ano = new Date(Date.now() - 3 * 60 * 60 * 1000).getFullYear();
+    assert.equal(res.ok, true);
+    assert.equal(res.status, 'AUTORIZADA');
+    assert.equal(res.rpsNumero, 1);
+    assert.equal(res.rpsSerie, 'RPS');
+    assert.equal(res.assinado, false); // nenhum certificado PEM configurado
+    assert.equal(res.nfseNumero, `${ano}00000000001`);
+    assert.equal(res.nfseNumero!.length, 15);
+    assert.ok(res.codigoVerificacao && res.codigoVerificacao.length === 8);
+    assert.equal(res.protocolo, `PBH-HOM-AG${ag1!.id}-RPS1`);
+    assert.ok(res.linkConsulta && res.linkConsulta.includes('bhissdigital'));
+
+    // XML ABRASF 1.00 / PBH gerado no envio
+    assert.ok(res.xmlEnvio.includes('<GerarNfseEnvio'));
+    assert.ok(res.xmlEnvio.includes('<InscricaoMunicipal>01234560015</InscricaoMunicipal>'));
+    assert.ok(res.xmlEnvio.includes('<Cnpj>65491970000182</Cnpj>'));
+    assert.ok(res.xmlEnvio.includes('<CodigoMunicipio>3106200</CodigoMunicipio>'));
+    assert.ok(res.xmlEnvio.includes('<ValorServicos>250.00</ValorServicos>'));
+    assert.ok(res.xmlEnvio.includes('<Aliquota>0.0200</Aliquota>'));
+    assert.ok(res.xmlEnvio.includes('<ValorIss>5.00</ValorIss>'));
+    assert.ok(res.xmlEnvio.includes('<ItemListaServico>14.01</ItemListaServico>'));
+    assert.ok(res.xmlEnvio.includes('<CodigoTributacaoMunicipio>140100188</CodigoTributacaoMunicipio>'));
+    assert.ok(res.xmlEnvio.includes('<Cpf>52998224725</Cpf>'));
+    assert.ok(res.xmlEnvio.includes('Maria Cliente Homolog'));
+    assert.ok(res.xmlEnvio.includes('Consultoria em TI'));
+    assert.ok(res.xmlEnvio.includes('05/12/2026 das 09:00 às 10:00'));
+    assert.ok(res.xmlEnvio.includes('Obs.: Atendimento remoto'));
+
+    // Retorno simulado do BHISS
+    assert.ok(res.xmlRetorno!.includes('<GerarNfseResposta'));
+    assert.ok(res.xmlRetorno!.includes(`<Numero>${res.nfseNumero}</Numero>`));
+    assert.ok(res.xmlRetorno!.includes(`<CodigoVerificacao>${res.codigoVerificacao}</CodigoVerificacao>`));
+    assert.ok(res.xmlRetorno!.includes('<Ambiente>HOMOLOGACAO</Ambiente>'));
+
+    // Histórico de emissões do agendamento
+    const hist = await ctx.d1
+      .prepare(
+        `SELECT status, ambiente, modo_envio, rps_numero, rps_serie, nfse_numero,
+                codigo_verificacao, protocolo, valor_servicos, valor_iss,
+                item_lista_servico, codigo_tributacao
+           FROM nfse_agendamentos_emissoes
+          WHERE empresa_id = ? AND agendamento_id = ?`,
+      )
+      .bind(empId, ag1!.id)
+      .first<any>();
+    assert.ok(hist);
+    assert.equal(hist.status, 'AUTORIZADA');
+    assert.equal(hist.ambiente, 'HOMOLOGACAO');
+    assert.equal(hist.modo_envio, 'HOMOLOGACAO_SIMULADA');
+    assert.equal(hist.rps_numero, 1);
+    assert.equal(hist.rps_serie, 'RPS');
+    assert.equal(hist.nfse_numero, res.nfseNumero);
+    assert.equal(hist.codigo_verificacao, res.codigoVerificacao);
+    assert.equal(hist.protocolo, res.protocolo);
+    assert.equal(hist.valor_servicos, 250);
+    assert.equal(hist.valor_iss, 5);
+    assert.equal(hist.item_lista_servico, '14.01');
+    assert.equal(hist.codigo_tributacao, '140100188');
+
+    // Central de transmissões
+    const tx = await ctx.d1
+      .prepare(
+        `SELECT tipo, operacao, status, assinado, qtd_rps, nfse_numero
+           FROM nfse_transmissoes
+          WHERE empresa_id = ? AND agendamento_id = ?`,
+      )
+      .bind(empId, ag1!.id)
+      .first<any>();
+    assert.ok(tx);
+    assert.equal(tx.tipo, 'AGENDAMENTO');
+    assert.equal(tx.operacao, 'GerarNfse');
+    assert.equal(tx.status, 'AUTORIZADA');
+    assert.equal(tx.assinado, 0);
+    assert.equal(tx.qtd_rps, 1);
+    assert.equal(tx.nfse_numero, res.nfseNumero);
+
+    // Agendamento atualizado com os dados fiscais
+    const agDb = await ctx.d1
+      .prepare(
+        `SELECT nfse_status, nfse_numero, nfse_rps_numero, nfse_rps_serie,
+                nfse_codigo_verificacao, nfse_protocolo, nfse_emitida_em
+           FROM agendamentos WHERE id = ?`,
+      )
+      .bind(ag1!.id)
+      .first<any>();
+    assert.equal(agDb.nfse_status, 'AUTORIZADA');
+    assert.equal(agDb.nfse_numero, res.nfseNumero);
+    assert.equal(agDb.nfse_rps_numero, 1);
+    assert.equal(agDb.nfse_rps_serie, 'RPS');
+    assert.equal(agDb.nfse_codigo_verificacao, res.codigoVerificacao);
+    assert.equal(agDb.nfse_protocolo, res.protocolo);
+    assert.ok(agDb.nfse_emitida_em);
+
+    // Próximo RPS avançou de 1 para 2
+    const depoisRps = await ctx.d1
+      .prepare('SELECT nfse_bh_proximo_rps FROM empresas WHERE id = ?')
+      .bind(empId)
+      .first<number>('nfse_bh_proximo_rps');
+    assert.equal(depoisRps, 2);
+
+    // Segunda emissão deve usar o RPS 2 e gerar outra NFS-e, mantendo a sequência
+    const ag2 = await ctx.d1
+      .prepare(
+        `INSERT INTO agendamentos (empresa_id, parceiro_id, servico_id, data, hora_inicio, hora_fim, duracao_minutos, preco, status)
+         VALUES (?, ?, ?, '2026-12-06', '11:00', '12:00', 60, 250.00, 'CONCLUIDO')
+         RETURNING id`,
+      )
+      .bind(empId, cli!.id, srv.id)
+      .first<{ id: number }>();
+    const res2 = await emitirNfseAgendamentoBeloHorizonte(ctx.d1, {
+      empresaId: empId,
+      agendamentoId: ag2!.id,
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(res2.status, 'AUTORIZADA');
+    assert.equal(res2.rpsNumero, 2);
+    assert.equal(res2.nfseNumero, `${ano}00000000002`);
+    assert.notEqual(res2.nfseNumero, res.nfseNumero);
+
+    const depoisRps2 = await ctx.d1
+      .prepare('SELECT nfse_bh_proximo_rps FROM empresas WHERE id = ?')
+      .bind(empId)
+      .first<number>('nfse_bh_proximo_rps');
+    assert.equal(depoisRps2, 3);
+  });
+
+  test('NFS-e homologação: exige agendamento CONCLUÍDO e aplica overrides de valor, alíquota, item, código de tributação e discriminação', async () => {
+    const cad = await registrarEmpresaComUsuario(ctx.d1, {
+      codigo: 'emp-nfse-override',
+      razao: 'SERVICOS OVERRIDE LTDA',
+      cnpj: '65.491.970/0001-82',
+      nome: 'Gestor Override',
+      login: 'gestoroverride',
+      senha: 'SenhaForte123!',
+    });
+    assert.equal(cad.ok, true);
+    const empId = cad.empresaId!;
+
+    await ctx.d1
+      .prepare(
+        `UPDATE empresas
+            SET nfse_bh_ativo = 1,
+                nfse_bh_ambiente = 'HOMOLOGACAO',
+                nfse_bh_modo_envio = 'HOMOLOGACAO_SIMULADA',
+                nfse_bh_inscricao_municipal = '01234560015',
+                nfse_bh_item_lista_servico = '14.01',
+                nfse_bh_codigo_tributacao = '140100188',
+                nfse_bh_aliquota_iss = 2.0,
+                nfse_bh_proximo_rps = 10
+          WHERE id = ?`,
+      )
+      .bind(empId)
+      .run();
+
+    const cli = await ctx.d1
+      .prepare(
+        `INSERT INTO parceiros (empresa_id, tipo_pessoa, eh_cliente, nome, documento, ativo)
+         VALUES (?, 'F', 1, 'Cliente Override', '11144477735', 1) RETURNING id`,
+      )
+      .bind(empId)
+      .first<{ id: number }>();
+
+    const srv = await criarServico(ctx.d1, empId, {
+      nome: 'Serviço Padrão',
+      duracaoMinutos: 30,
+      preco: 100,
+    });
+
+    const ag = await ctx.d1
+      .prepare(
+        `INSERT INTO agendamentos (empresa_id, parceiro_id, servico_id, data, hora_inicio, hora_fim, duracao_minutos, preco, status)
+         VALUES (?, ?, ?, '2026-12-07', '14:00', '14:30', 30, 100.00, 'AGENDADO')
+         RETURNING id`,
+      )
+      .bind(empId, cli!.id, srv.id)
+      .first<{ id: number }>();
+
+    // Enquanto não concluído, a emissão é bloqueada
+    await assert.rejects(
+      () => emitirNfseAgendamentoBeloHorizonte(ctx.d1, { empresaId: empId, agendamentoId: ag!.id }),
+      /CONCLUÍDO/i,
+    );
+
+    await ctx.d1.prepare("UPDATE agendamentos SET status = 'CONCLUIDO' WHERE id = ?").bind(ag!.id).run();
+
+    const res = await emitirNfseAgendamentoBeloHorizonte(ctx.d1, {
+      empresaId: empId,
+      agendamentoId: ag!.id,
+      valorServicosCustom: 500,
+      aliquotaIssCustom: 3.5,
+      itemListaServicoCustom: '01.07',
+      codigoTributacaoCustom: '010701001',
+      discriminacaoCustom: 'Serviço customizado de teste em homologação',
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.status, 'AUTORIZADA');
+    assert.equal(res.rpsNumero, 10);
+    assert.ok(res.xmlEnvio.includes('<ValorServicos>500.00</ValorServicos>'));
+    assert.ok(res.xmlEnvio.includes('<Aliquota>0.0350</Aliquota>'));
+    assert.ok(res.xmlEnvio.includes('<ValorIss>17.50</ValorIss>'));
+    assert.ok(res.xmlEnvio.includes('<ItemListaServico>01.07</ItemListaServico>'));
+    assert.ok(res.xmlEnvio.includes('<CodigoTributacaoMunicipio>010701001</CodigoTributacaoMunicipio>'));
+    assert.ok(res.xmlEnvio.includes('<Discriminacao>Serviço customizado de teste em homologação</Discriminacao>'));
+
+    const hist = await ctx.d1
+      .prepare(
+        `SELECT valor_servicos, aliquota_iss, valor_iss, item_lista_servico, codigo_tributacao, discriminacao
+           FROM nfse_agendamentos_emissoes
+          WHERE empresa_id = ? AND agendamento_id = ?`,
+      )
+      .bind(empId, ag!.id)
+      .first<any>();
+    assert.equal(hist.valor_servicos, 500);
+    assert.equal(hist.aliquota_iss, 3.5);
+    assert.equal(hist.valor_iss, 17.5);
+    assert.equal(hist.item_lista_servico, '01.07');
+    assert.equal(hist.codigo_tributacao, '010701001');
+    assert.equal(hist.discriminacao, 'Serviço customizado de teste em homologação');
+
+    const depoisRps = await ctx.d1
+      .prepare('SELECT nfse_bh_proximo_rps FROM empresas WHERE id = ?')
+      .bind(empId)
+      .first<number>('nfse_bh_proximo_rps');
+    assert.equal(depoisRps, 11);
+  });
+
+  test('NFS-e homologação: assina o XML com XMLDSig (RSA-SHA1) e valida criptograficamente as referências <InfRps> e <LoteRps>', async () => {
+    const cad = await registrarEmpresaComUsuario(ctx.d1, {
+      codigo: 'emp-nfse-assinada',
+      razao: 'SERVICOS ASSINADOS LTDA',
+      cnpj: '65.491.970/0001-82',
+      nome: 'Gestor Assinatura',
+      login: 'gestorassinatura',
+      senha: 'SenhaForte123!',
+    });
+    assert.equal(cad.ok, true);
+    const empId = cad.empresaId!;
+
+    const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const privatePem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    const certPem = `-----BEGIN CERTIFICATE-----\n${Buffer.from('CERT-A1-NFSE-HOMOLOG-TESTE').toString('base64')}\n-----END CERTIFICATE-----`;
+
+    await ctx.d1
+      .prepare(
+        `UPDATE empresas
+            SET nfse_bh_ativo = 1,
+                nfse_bh_ambiente = 'HOMOLOGACAO',
+                nfse_bh_modo_envio = 'HOMOLOGACAO_SIMULADA',
+                nfse_bh_inscricao_municipal = '01234560015',
+                nfse_bh_aliquota_iss = 2.0,
+                nfse_bh_proximo_rps = 20,
+                nfse_bh_cert_pem = ?,
+                nfse_bh_chave_pem = ?
+          WHERE id = ?`,
+      )
+      .bind(certPem, privatePem, empId)
+      .run();
+
+    const cli = await ctx.d1
+      .prepare(
+        `INSERT INTO parceiros (empresa_id, tipo_pessoa, eh_cliente, nome, documento, ativo)
+         VALUES (?, 'F', 1, 'Cliente Assinado', '52998224725', 1) RETURNING id`,
+      )
+      .bind(empId)
+      .first<{ id: number }>();
+
+    const srv = await criarServico(ctx.d1, empId, { nome: 'Serviço Assinado', duracaoMinutos: 30, preco: 180 });
+
+    const ag = await ctx.d1
+      .prepare(
+        `INSERT INTO agendamentos (empresa_id, parceiro_id, servico_id, data, hora_inicio, hora_fim, duracao_minutos, preco, status)
+         VALUES (?, ?, ?, '2026-12-08', '08:00', '08:30', 30, 180.00, 'CONCLUIDO')
+         RETURNING id`,
+      )
+      .bind(empId, cli!.id, srv.id)
+      .first<{ id: number }>();
+
+    const res = await emitirNfseAgendamentoBeloHorizonte(ctx.d1, {
+      empresaId: empId,
+      agendamentoId: ag!.id,
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.status, 'AUTORIZADA');
+    assert.equal(res.rpsNumero, 20);
+    assert.equal(res.assinado, true);
+    assert.ok(res.xmlEnvio.includes('<Signature'));
+    assert.ok(res.xmlEnvio.includes('URI="#rps20"'));
+    assert.ok(res.xmlEnvio.includes('URI="#lote20"'));
+
+    // Verifica criptograficamente a assinatura RSA-SHA1 do primeiro SignedInfo com a chave pública real
+    const sigMatch = /<SignedInfo>([\s\S]*?)<\/SignedInfo><SignatureValue>([^<]+)<\/SignatureValue>/.exec(
+      res.xmlEnvio,
+    );
+    assert.ok(sigMatch);
+    const signedInfoCanon = `<SignedInfo xmlns="http://www.w3.org/2000/09/xmldsig#">${sigMatch[1]}</SignedInfo>`;
+    const sigOk = crypto.verify(
+      'RSA-SHA1',
+      Buffer.from(signedInfoCanon, 'utf8'),
+      publicKey,
+      Buffer.from(sigMatch[2], 'base64'),
+    );
+    assert.equal(sigOk, true);
+
+    // Central de transmissões registra que o XML foi assinado
+    const tx = await ctx.d1
+      .prepare('SELECT assinado, status FROM nfse_transmissoes WHERE empresa_id = ? AND agendamento_id = ?')
+      .bind(empId, ag!.id)
+      .first<any>();
+    assert.equal(tx.assinado, 1);
+    assert.equal(tx.status, 'AUTORIZADA');
+  });
+
+  test('NFS-e BH: modo real sem CNPJ e Inscrição Municipal é rejeitado antes de qualquer transmissão', async () => {
+    const cad = await registrarEmpresaComUsuario(ctx.d1, {
+      codigo: 'emp-nfse-sem-cfg',
+      razao: 'EMPRESA SEM CONFIG FISCAL LTDA',
+      nome: 'Gestor Sem Cfg',
+      login: 'gestorsemcfg',
+      senha: 'SenhaForte123!',
+    });
+    assert.equal(cad.ok, true);
+    const empId = cad.empresaId!;
+
+    await ctx.d1
+      .prepare(
+        `UPDATE empresas
+            SET nfse_bh_ativo = 1,
+                nfse_bh_ambiente = 'HOMOLOGACAO',
+                nfse_bh_modo_envio = 'PROXY_PBH_ABRASF',
+                nfse_bh_proximo_rps = 5
+          WHERE id = ?`,
+      )
+      .bind(empId)
+      .run();
+
+    const cli = await ctx.d1
+      .prepare(
+        `INSERT INTO parceiros (empresa_id, tipo_pessoa, eh_cliente, nome, documento, ativo)
+         VALUES (?, 'F', 1, 'Cliente Sem Cfg', '11144477735', 1) RETURNING id`,
+      )
+      .bind(empId)
+      .first<{ id: number }>();
+
+    const srv = await criarServico(ctx.d1, empId, { nome: 'Serviço Sem Cfg', duracaoMinutos: 30, preco: 90 });
+
+    const ag = await ctx.d1
+      .prepare(
+        `INSERT INTO agendamentos (empresa_id, parceiro_id, servico_id, data, hora_inicio, hora_fim, duracao_minutos, preco, status)
+         VALUES (?, ?, ?, '2026-12-09', '10:00', '10:30', 30, 90.00, 'CONCLUIDO')
+         RETURNING id`,
+      )
+      .bind(empId, cli!.id, srv.id)
+      .first<{ id: number }>();
+
+    const res = await emitirNfseAgendamentoBeloHorizonte(ctx.d1, {
+      empresaId: empId,
+      agendamentoId: ag!.id,
+    });
+
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 'REJEITADA');
+    assert.match(res.mensagem, /CNPJ.*Inscrição Municipal/i);
+    assert.equal(res.nfseNumero, null);
+
+    // Nada deve ter sido transmitido nem incrementado: sem histórico e RPS inalterado
+    const histCount = await ctx.d1
+      .prepare('SELECT COUNT(*) AS n FROM nfse_agendamentos_emissoes WHERE empresa_id = ? AND agendamento_id = ?')
+      .bind(empId, ag!.id)
+      .first<number>('n');
+    assert.equal(histCount, 0);
+
+    const txCount = await ctx.d1
+      .prepare('SELECT COUNT(*) AS n FROM nfse_transmissoes WHERE empresa_id = ? AND agendamento_id = ?')
+      .bind(empId, ag!.id)
+      .first<number>('n');
+    assert.equal(txCount, 0);
+
+    const agDb = await ctx.d1
+      .prepare('SELECT nfse_status, nfse_numero FROM agendamentos WHERE id = ?')
+      .bind(ag!.id)
+      .first<any>();
+    assert.equal(agDb.nfse_status, null);
+    assert.equal(agDb.nfse_numero, null);
+
+    const rps = await ctx.d1
+      .prepare('SELECT nfse_bh_proximo_rps FROM empresas WHERE id = ?')
+      .bind(empId)
+      .first<number>('nfse_bh_proximo_rps');
+    assert.equal(rps, 5);
+  });
 });

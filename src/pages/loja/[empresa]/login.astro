@@ -90,7 +90,7 @@ if (Astro.request.method === 'POST') {
     {erro && <div class="msg err">{erro}</div>}
     <p>
       <label for="ident">CPF, CNPJ ou E-mail</label>
-      <input id="ident" name="ident" value={ident} required autofocus />
+      <input id="ident" name="ident" value={ident} required autofocus placeholder="Digite os números do CPF/CNPJ ou seu e-mail" />
     </p>
     <p>
       <label for="senha">Senha</label>
@@ -104,4 +104,12 @@ if (Astro.request.method === 'POST') {
       Ainda não tem cadastro? <a href={`/loja/${empCodigo}/cadastro`}><strong>Cadastre-se para comprar</strong></a>
     </p>
   </form>
+  <script is:inline>
+    (function () {
+      const inp = document.getElementById('ident');
+      if (inp && window.DocMask) {
+        window.DocMask.bind(inp, { allowEmail: true });
+      }
+    })();
+  </script>
 </LojaLayout>

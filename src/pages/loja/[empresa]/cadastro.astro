@@ -8,7 +8,17 @@ import {
   hashPassword,
   CLIENT_SESSION_COOKIE,
 } from '../../../lib/auth';
-import { str, onlyDigits, cleanDoc, validCPF, validCNPJ, validEmail, UFS } from '../../../lib/validate';
+import {
+  str,
+  onlyDigits,
+  cleanDoc,
+  validCPF,
+  validCNPJ,
+  validEmail,
+  formatDoc,
+  formatPhoneBr,
+  UFS,
+} from '../../../lib/validate';
 
 const empCodigo = String(Astro.params.empresa ?? '').toLowerCase();
 const empresa = await getLojaEmpresa(empCodigo);
@@ -27,7 +37,9 @@ if (Astro.request.method === 'POST') {
   const tipo = f.get('tipo_pessoa') === 'J' ? 'J' : 'F';
   const cnpjNovoFormato = tipo === 'J' && f.get('cnpj_novo_formato') ? 1 : 0;
   const rawDoc = str(f, 'documento', 30);
-  const docLimpo = tipo === 'J' && cnpjNovoFormato ? cleanDoc(rawDoc) : onlyDigits(rawDoc);
+  const docLimpo = tipo === 'J' && cnpjNovoFormato ? cleanDoc(rawDoc).slice(0, 14) : onlyDigits(rawDoc).slice(0, tipo === 'J' ? 14 : 11);
+  const celularDigits = onlyDigits(str(f, 'celular', 30)).slice(0, 11);
+  const telefoneDigits = onlyDigits(str(f, 'telefone', 30)).slice(0, 11);
 
   p = {
     tipo_pessoa: tipo,
@@ -36,9 +48,10 @@ if (Astro.request.method === 'POST') {
     nome_fantasia: str(f, 'nome_fantasia'),
     documento: docLimpo,
     rg_ie: str(f, 'rg_ie', 30),
+    inscricao_municipal: tipo === 'J' ? str(f, 'inscricao_municipal', 30) : '',
     email: str(f, 'email').toLowerCase(),
-    telefone: str(f, 'telefone', 30),
-    celular: str(f, 'celular', 30),
+    telefone: formatPhoneBr(telefoneDigits),
+    celular: formatPhoneBr(celularDigits),
     cep: onlyDigits(str(f, 'cep', 12)),
     logradouro: str(f, 'logradouro'),
     numero: str(f, 'numero', 20),
@@ -54,11 +67,11 @@ if (Astro.request.method === 'POST') {
   else if (tipo === 'F' && !validCPF(p.documento)) erro = 'CPF inválido.';
   else if (tipo === 'J' && !validCNPJ(p.documento, !!cnpjNovoFormato)) erro = 'CNPJ inválido.';
   else if (!p.email || !validEmail(p.email)) erro = 'Informe um e-mail válido.';
+  else if (celularDigits && celularDigits.length < 10) erro = 'Informe um Celular / WhatsApp válido com DDD (10 ou 11 dígitos).';
   else if (p.uf && !UFS.includes(p.uf)) erro = 'UF inválida.';
   else if (senha.length < 6) erro = 'A senha deve ter pelo menos 6 caracteres.';
 
   if (!erro) {
-    // Verifica se o cliente/fornecedor já existe no cadastro de parceiros da empresa
     const existente = await db()
       .prepare('SELECT id, senha_hash FROM parceiros WHERE empresa_id = ? AND documento = ?')
       .bind(empresa.id, p.documento)
@@ -71,12 +84,12 @@ if (Astro.request.method === 'POST') {
       let parceiroId = existente?.id ?? 0;
 
       if (existente) {
-        // Alimenta/atualiza o cadastro já existente na tabela parceiros e marca eh_cliente = 1
         await db()
           .prepare(
             `UPDATE parceiros
-                SET tipo_pessoa = ?, eh_cliente = 1, ativo = 1,
-                    nome = ?, nome_fantasia = COALESCE(?, nome_fantasia), rg_ie = COALESCE(?, rg_ie),
+                SET tipo_pessoa = ?, cnpj_novo_formato = ?, eh_cliente = 1, ativo = 1,
+                    nome = ?, nome_fantasia = COALESCE(?, nome_fantasia),
+                    rg_ie = COALESCE(?, rg_ie), inscricao_municipal = COALESCE(?, inscricao_municipal),
                     email = ?, telefone = COALESCE(?, telefone), celular = COALESCE(?, celular),
                     cep = COALESCE(?, cep), logradouro = COALESCE(?, logradouro), numero = COALESCE(?, numero),
                     complemento = COALESCE(?, complemento), bairro = COALESCE(?, bairro),
@@ -86,9 +99,11 @@ if (Astro.request.method === 'POST') {
           )
           .bind(
             p.tipo_pessoa,
+            p.cnpj_novo_formato,
             p.nome,
             p.nome_fantasia || null,
             p.rg_ie || null,
+            p.inscricao_municipal || null,
             p.email,
             p.telefone || null,
             p.celular || null,
@@ -105,23 +120,24 @@ if (Astro.request.method === 'POST') {
           )
           .run();
       } else {
-        // Insere diretamente na tabela parceiros (o mesmo cadastro de clientes do Backoffice)
         const ins = await db()
           .prepare(
             `INSERT INTO parceiros
-               (empresa_id, tipo_pessoa, eh_cliente, eh_fornecedor, nome, nome_fantasia,
-                documento, rg_ie, email, telefone, celular,
+               (empresa_id, tipo_pessoa, cnpj_novo_formato, eh_cliente, eh_fornecedor, nome, nome_fantasia,
+                documento, rg_ie, inscricao_municipal, email, telefone, celular,
                 cep, logradouro, numero, complemento, bairro, cidade, uf, ativo, senha_hash)
-             VALUES (?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+             VALUES (?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
              RETURNING id`,
           )
           .bind(
             empresa.id,
             p.tipo_pessoa,
+            p.cnpj_novo_formato,
             p.nome,
             p.nome_fantasia || null,
             p.documento,
             p.rg_ie || null,
+            p.inscricao_municipal || null,
             p.email,
             p.telefone || null,
             p.celular || null,
@@ -185,19 +201,26 @@ const pj = p.tipo_pessoa === 'J';
         <input
           name="documento"
           id="inp-doc"
-          value={v('documento')}
+          value={formatDoc(v('documento'))}
           required
           inputmode={pj && p.cnpj_novo_formato ? 'text' : 'numeric'}
-          maxlength="18"
+          maxlength={pj ? 18 : 14}
+          placeholder={pj ? (p.cnpj_novo_formato ? 'Digite os 14 caracteres do CNPJ' : 'Digite os 14 números do CNPJ') : 'Digite os 11 números do CPF'}
+          autocomplete="off"
           style="text-transform:uppercase"
         />
+        <small id="doc-feedback" style="display:none;font-size:11.5px;margin-top:3px;font-weight:600"></small>
       </div>
       <div class="c4">
         <label id="lbl-rg">{pj ? 'Inscrição estadual' : 'RG'}</label>
         <input name="rg_ie" value={v('rg_ie')} />
       </div>
 
-      <div class="c8">
+      <div class="c4" id="wrap-im" style={pj ? '' : 'display:none'}>
+        <label>Inscrição Municipal</label>
+        <input name="inscricao_municipal" id="inp-im" value={v('inscricao_municipal')} maxlength="30" placeholder="Opcional (PJ)" />
+      </div>
+      <div class={pj ? 'c4' : 'c8'} id="wrap-nome">
         <label id="lbl-nome">{pj ? 'Razão social *' : 'Nome completo *'}</label>
         <input name="nome" value={v('nome')} required />
       </div>
@@ -212,11 +235,25 @@ const pj = p.tipo_pessoa === 'J';
       </div>
       <div class="c3">
         <label>Celular / WhatsApp</label>
-        <input name="celular" value={v('celular')} />
+        <input
+          name="celular"
+          id="inp-celular"
+          value={formatPhoneBr(v('celular'))}
+          inputmode="numeric"
+          maxlength="15"
+          placeholder="(00) 00000-0000"
+        />
       </div>
       <div class="c3">
         <label>Telefone</label>
-        <input name="telefone" value={v('telefone')} />
+        <input
+          name="telefone"
+          id="inp-telefone"
+          value={formatPhoneBr(v('telefone'))}
+          inputmode="numeric"
+          maxlength="15"
+          placeholder="(00) 0000-0000"
+        />
       </div>
 
       <div class="c12">
@@ -271,79 +308,117 @@ const pj = p.tipo_pessoa === 'J';
 </LojaLayout>
 
 <script is:inline>
-  const form = document.getElementById('form-cad-loja');
-  const t = document.getElementById('tipo');
-  const wrapCnpjNovo = document.getElementById('wrap-cnpj-novo');
-  const chkCnpjNovo = document.getElementById('chk-cnpj-novo');
-  const inpDoc = document.getElementById('inp-doc');
-  const setTipo = () => {
-    const j = t.value === 'J';
-    const novoFmt = j && chkCnpjNovo && chkCnpjNovo.checked;
-    document.getElementById('lbl-nome').textContent = j ? 'Razão social *' : 'Nome completo *';
-    document.getElementById('lbl-fantasia').textContent = j ? 'Nome fantasia' : 'Apelido';
-    document.getElementById('lbl-doc').textContent = j ? 'CNPJ *' : 'CPF *';
-    document.getElementById('lbl-rg').textContent = j ? 'Inscrição estadual' : 'RG';
-    if (wrapCnpjNovo) wrapCnpjNovo.style.display = j ? 'inline-flex' : 'none';
-    if (inpDoc) inpDoc.inputMode = novoFmt ? 'text' : 'numeric';
-  };
-  t.addEventListener('change', setTipo);
-  chkCnpjNovo?.addEventListener('change', setTipo);
-  inpDoc?.addEventListener('input', () => {
-    if (t.value === 'J' && /[a-zA-Z]/.test(inpDoc.value) && chkCnpjNovo && !chkCnpjNovo.checked) {
-      chkCnpjNovo.checked = true;
-      setTipo();
-    }
-    inpDoc.value = inpDoc.value.toUpperCase();
-  });
+  (function () {
+    const form = document.getElementById('form-cad-loja');
+    const t = document.getElementById('tipo');
+    const wrapCnpjNovo = document.getElementById('wrap-cnpj-novo');
+    const chkCnpjNovo = document.getElementById('chk-cnpj-novo');
+    const wrapIm = document.getElementById('wrap-im');
+    const wrapNome = document.getElementById('wrap-nome');
+    const inpDoc = document.getElementById('inp-doc');
+    const docFeedback = document.getElementById('doc-feedback');
+    const inpCelular = document.getElementById('inp-celular');
+    const inpTelefone = document.getElementById('inp-telefone');
 
-  // Ao digitar CNPJ de 14 dígitos, busca dados públicos automaticamente
-  inpDoc.addEventListener('blur', async () => {
-    const doc = (inpDoc.value || '').toUpperCase().replace(/[^0-9A-Z]/g, '');
-    if (doc.length !== 14) return;
-    if (form.querySelector('[name="nome"]').value.trim()) return;
-    try {
-      const r = await fetch('/api/consulta-doc?doc=' + doc);
-      const data = await r.json();
-      if (r.ok && data.dados) {
-        const d = data.dados;
-        t.value = 'J';
-        setTipo();
-        ['nome','nome_fantasia','rg_ie','email','telefone','celular','cep','logradouro','numero','complemento','bairro','cidade','uf'].forEach((k) => {
-          if (d[k]) form.querySelector(`[name="${k}"]`).value = d[k];
-        });
-      }
-    } catch {}
-  });
-
-  // Ao digitar CEP de 8 dígitos, carrega endereço dos Correios automaticamente
-  const inpCep = document.getElementById('inp-cep');
-  const cepStatus = document.getElementById('cep-status');
-  let ultimoCep = '';
-  async function buscarCep() {
-    const cep = (inpCep.value || '').replace(/\D/g, '');
-    if (cep.length !== 8 || cep === ultimoCep) return;
-    ultimoCep = cep;
-    cepStatus.textContent = 'Consultando Correios...';
-    try {
-      const r = await fetch('/api/consulta-cep?cep=' + cep);
-      const data = await r.json();
-      if (r.ok && data.endereco) {
-        const e = data.endereco;
-        if (e.logradouro) form.querySelector('[name="logradouro"]').value = e.logradouro;
-        if (e.bairro) form.querySelector('[name="bairro"]').value = e.bairro;
-        if (e.cidade) form.querySelector('[name="cidade"]').value = e.cidade;
-        if (e.uf) form.querySelector('[name="uf"]').value = e.uf;
-        cepStatus.textContent = '✓ Endereço preenchido';
-        form.querySelector('[name="numero"]')?.focus();
-      } else {
-        cepStatus.textContent = data.erro || '';
-      }
-    } catch {
-      cepStatus.textContent = '';
+    function maskPhone(raw) {
+      const d = String(raw || '').replace(/\D/g, '').slice(0, 11);
+      if (!d) return '';
+      if (d.length <= 2) return '(' + d;
+      if (d.length <= 6) return '(' + d.slice(0, 2) + ') ' + d.slice(2);
+      if (d.length <= 10) return '(' + d.slice(0, 2) + ') ' + d.slice(2, 6) + '-' + d.slice(6);
+      return '(' + d.slice(0, 2) + ') ' + d.slice(2, 7) + '-' + d.slice(7, 11);
     }
-  }
-  inpCep.addEventListener('input', () => {
-    if ((inpCep.value || '').replace(/\D/g, '').length === 8) buscarCep();
-  });
-  inpCep.addEventListener('blur', buscarCep);
+
+    const docBinder = window.DocMask
+      ? window.DocMask.bind(inpDoc, {
+          getMode: () => (t.value === 'J' ? 'cnpj' : 'cpf'),
+          isAlnum: () => t.value === 'J' && !!(chkCnpjNovo && chkCnpjNovo.checked),
+          onAutoAlnum: () => {
+            if (t.value === 'J' && chkCnpjNovo && !chkCnpjNovo.checked) {
+              chkCnpjNovo.checked = true;
+              setTipo();
+            }
+          },
+          feedbackEl: docFeedback,
+          onBlurValid: async (doc, mode) => {
+            if (mode !== 'cnpj' || doc.length !== 14) return;
+            if (form.querySelector('[name="nome"]').value.trim()) return;
+            try {
+              const r = await fetch('/api/consulta-doc?doc=' + encodeURIComponent(doc));
+              const data = await r.json();
+              if (r.ok && data.dados) {
+                const d = data.dados;
+                t.value = 'J';
+                setTipo();
+                ['nome', 'nome_fantasia', 'rg_ie', 'email', 'cep', 'logradouro', 'numero', 'complemento', 'bairro', 'cidade', 'uf'].forEach((k) => {
+                  if (d[k] && form.querySelector(`[name="${k}"]`)) {
+                    form.querySelector(`[name="${k}"]`).value = d[k];
+                  }
+                });
+                if (d.celular && inpCelular) inpCelular.value = maskPhone(d.celular);
+                if (d.telefone && inpTelefone) inpTelefone.value = maskPhone(d.telefone);
+                docBinder.validate();
+              }
+            } catch {}
+          },
+        })
+      : null;
+
+    const setTipo = () => {
+      const j = t.value === 'J';
+      document.getElementById('lbl-nome').textContent = j ? 'Razão social *' : 'Nome completo *';
+      document.getElementById('lbl-fantasia').textContent = j ? 'Nome fantasia' : 'Apelido';
+      document.getElementById('lbl-doc').textContent = j ? 'CNPJ *' : 'CPF *';
+      document.getElementById('lbl-rg').textContent = j ? 'Inscrição estadual' : 'RG';
+      if (wrapCnpjNovo) wrapCnpjNovo.style.display = j ? 'inline-flex' : 'none';
+      if (wrapIm) wrapIm.style.display = j ? '' : 'none';
+      if (wrapNome) wrapNome.className = j ? 'c4' : 'c8';
+      docBinder?.sync();
+    };
+
+    t.addEventListener('change', setTipo);
+    chkCnpjNovo?.addEventListener('change', setTipo);
+
+    // Máscara de Celular / WhatsApp e Telefone (CT-005: máx. 11 dígitos, DDD entre parênteses)
+    [inpCelular, inpTelefone].forEach((el) => {
+      if (!el) return;
+      el.addEventListener('input', () => {
+        el.value = maskPhone(el.value);
+      });
+    });
+
+    // Ao digitar CEP de 8 dígitos, carrega endereço dos Correios automaticamente
+    const inpCep = document.getElementById('inp-cep');
+    const cepStatus = document.getElementById('cep-status');
+    let ultimoCep = '';
+    async function buscarCep() {
+      const cep = (inpCep.value || '').replace(/\D/g, '');
+      if (cep.length !== 8 || cep === ultimoCep) return;
+      ultimoCep = cep;
+      cepStatus.textContent = 'Consultando Correios...';
+      try {
+        const r = await fetch('/api/consulta-cep?cep=' + cep);
+        const data = await r.json();
+        if (r.ok && data.endereco) {
+          const e = data.endereco;
+          if (e.logradouro) form.querySelector('[name="logradouro"]').value = e.logradouro;
+          if (e.bairro) form.querySelector('[name="bairro"]').value = e.bairro;
+          if (e.cidade) form.querySelector('[name="cidade"]').value = e.cidade;
+          if (e.uf) form.querySelector('[name="uf"]').value = e.uf;
+          cepStatus.textContent = '✓ Endereço preenchido';
+          form.querySelector('[name="numero"]')?.focus();
+        } else {
+          cepStatus.textContent = data.erro || '';
+        }
+      } catch {
+        cepStatus.textContent = '';
+      }
+    }
+    inpCep?.addEventListener('input', () => {
+      const d = (inpCep.value || '').replace(/\D/g, '').slice(0, 8);
+      inpCep.value = d.length > 5 ? d.slice(0, 5) + '-' + d.slice(5) : d;
+      if (d.length === 8) buscarCep();
+    });
+    inpCep?.addEventListener('blur', buscarCep);
+  })();
 </script>

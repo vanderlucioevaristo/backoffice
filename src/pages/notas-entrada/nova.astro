@@ -264,8 +264,9 @@ const rowsToRender: ItemForm[] =
       <div id="sug-forn-erro" class="msg err" style="display:none"></div>
       <div class="grid">
         <div class="c4">
-          <label>CNPJ / CPF</label>
-          <input id="sf-doc" required />
+          <label for="sf-doc">CNPJ / CPF (somente números)</label>
+          <input id="sf-doc" required inputmode="numeric" maxlength="18" placeholder="Digite somente os números" autocomplete="off" />
+          <small id="sf-doc-feedback" style="display:none;font-size:11.5px;margin-top:3px;font-weight:600"></small>
         </div>
         <div class="c4">
           <label>Inscrição Estadual</label>
@@ -715,6 +716,10 @@ const rowsToRender: ItemForm[] =
   const btnIgnorarForn = document.getElementById('btn-forn-ignorar');
   const btnConfirmarForn = document.getElementById('btn-forn-confirmar');
   const boxErroForn = document.getElementById('sug-forn-erro');
+  const sfDocInput = document.getElementById('sf-doc');
+  const sfDocBinder = window.DocMask
+    ? window.DocMask.bind(sfDocInput, { mode: 'auto', feedbackEl: document.getElementById('sf-doc-feedback') })
+    : null;
   let filaItensNovosPosForn = [];
   let avisoPosForn = '';
 
@@ -724,6 +729,7 @@ const rowsToRender: ItemForm[] =
     boxErroForn.style.display = 'none';
 
     document.getElementById('sf-doc').value = emit.documento || '';
+    sfDocBinder?.sync();
     document.getElementById('sf-ie').value = emit.rg_ie || '';
     document.getElementById('sf-fone').value = emit.telefone || '';
     document.getElementById('sf-nome').value = emit.nome || '';

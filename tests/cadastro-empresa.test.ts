@@ -68,6 +68,7 @@ import {
   cancelarNfePedido,
   gerarHtmlDanfeNfe,
 } from '../src/lib/nfe-sefaz.ts';
+import { formatPhoneBr, formatDoc, validCPF, validCNPJ } from '../src/lib/validate.ts';
 
 /**
  * Cria um adaptador compatível com D1Database sobre um arquivo SQLite temporário vazio
@@ -1948,5 +1949,54 @@ describe('Cadastro de Empresa com Usuário (Banco Temporário Isolado)', () => {
       .bind(empId)
       .first<number>('nfse_bh_proximo_rps');
     assert.equal(rps, 5);
+  });
+
+  test('correções QA v02: máscara/limite de telefone e CPF/CNPJ, Inscrição Municipal PJ e token de recuperação de senha', async () => {
+    // CT-002 & CT-005: formatação e limite estrito de 11 dígitos para celular e 11/14 para CPF/CNPJ
+    assert.equal(formatPhoneBr('31999887766999999'), '(31) 99988-7766');
+    assert.equal(formatPhoneBr('3133334444'), '(31) 3333-4444');
+    assert.equal(formatDoc('52998224725'), '529.982.247-25');
+    assert.equal(formatDoc('65491970000182'), '65.491.970/0001-82');
+    assert.equal(validCPF('52998224725'), true);
+    assert.equal(validCPF('11111111111'), false);
+    assert.equal(validCNPJ('65491970000182'), true);
+    assert.equal(validCNPJ('01234567891011'), false);
+
+    // CT-003 & CT-001: coluna inscricao_municipal em parceiros e tabela recuperacao_senha_tokens
+    const cad = await registrarEmpresaComUsuario(ctx.d1, {
+      codigo: 'loja-qa-v02',
+      razao: 'LOJA QA V02 LTDA',
+      nome: 'Admin QA',
+      login: 'adminqa',
+      senha: 'SenhaForte123!',
+    });
+    assert.equal(cad.ok, true);
+    const empId = cad.empresaId!;
+
+    const pj = await ctx.d1
+      .prepare(
+        `INSERT INTO parceiros (empresa_id, tipo_pessoa, eh_cliente, nome, documento, rg_ie, inscricao_municipal, email, celular, ativo)
+         VALUES (?, 'J', 1, 'Cliente PJ QA LTDA', '65491970000182', 'ISENTO', '01234560015', 'pj@teste.com.br', '(31) 99988-7766', 1)
+         RETURNING id, inscricao_municipal`,
+      )
+      .bind(empId)
+      .first<{ id: number; inscricao_municipal: string }>();
+    assert.equal(pj?.inscricao_municipal, '01234560015');
+
+    const expira = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+    await ctx.d1
+      .prepare(
+        `INSERT INTO recuperacao_senha_tokens (token_hash, empresa_id, parceiro_id, email, expira_em)
+         VALUES ('hash_teste_token_qa', ?, ?, 'pj@teste.com.br', ?)`,
+      )
+      .bind(empId, pj!.id, expira)
+      .run();
+
+    const tk = await ctx.d1
+      .prepare('SELECT parceiro_id, email, usado_em FROM recuperacao_senha_tokens WHERE token_hash = ?')
+      .bind('hash_teste_token_qa')
+      .first<any>();
+    assert.equal(tk.parceiro_id, pj!.id);
+    assert.equal(tk.usado_em, null);
   });
 });

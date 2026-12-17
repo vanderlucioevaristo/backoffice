@@ -1,7 +1,7 @@
 ---
 import Layout from '../../layouts/Layout.astro';
 import { db, hashPassword } from '../../lib/auth';
-import { str, onlyDigits, validCPF, validEmail } from '../../lib/validate';
+import { str, onlyDigits, validCPF, validEmail, formatDoc } from '../../lib/validate';
 
 const me = Astro.locals.user!;
 const idParam = Astro.params.id!;
@@ -65,7 +65,19 @@ const v = (k: string) => p[k] ?? '';
       <div class="c3"><label>Usuário (login) *</label><input name="login" value={v('login')} required readonly={!isNew} autocomplete="off" /></div>
       <div class="c3"><label>{isNew ? 'Senha *' : 'Nova senha (deixe vazio para manter)'}</label><input name="senha" type="password" minlength="8" required={isNew} autocomplete="new-password" /></div>
       <div class="c6"><label>E-mail</label><input name="email" type="email" value={v('email')} /></div>
-      <div class="c3"><label>CPF</label><input name="cpf" value={v('cpf')} inputmode="numeric" /></div>
+      <div class="c3">
+        <label for="inp-usr-cpf">CPF (somente números)</label>
+        <input
+          id="inp-usr-cpf"
+          name="cpf"
+          value={formatDoc(v('cpf'))}
+          inputmode="numeric"
+          maxlength="14"
+          placeholder="Digite os 11 números do CPF"
+          autocomplete="off"
+        />
+        <small id="cpf-usr-feedback" style="display:none;font-size:11.5px;margin-top:3px;font-weight:600"></small>
+      </div>
       <div class="c3"><label>Cargo</label><input name="cargo" value={v('cargo')} /></div>
       <div class="c3"><label>Telefone</label><input name="telefone" value={v('telefone')} /></div>
       <div class="c3"><label>Celular</label><input name="celular" value={v('celular')} /></div>
@@ -78,4 +90,13 @@ const v = (k: string) => p[k] ?? '';
     </div>
     <p class="row"><button>Salvar</button><a class="btn sec" href="/usuarios">Cancelar</a></p>
   </form>
+  <script is:inline>
+    (function () {
+      const inp = document.getElementById('inp-usr-cpf');
+      const fb = document.getElementById('cpf-usr-feedback');
+      if (inp && window.DocMask) {
+        window.DocMask.bind(inp, { mode: 'cpf', feedbackEl: fb });
+      }
+    })();
+  </script>
 </Layout>

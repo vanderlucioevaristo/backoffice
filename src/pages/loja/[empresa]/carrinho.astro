@@ -84,6 +84,7 @@ if (Astro.request.method === 'POST') {
       .prepare('DELETE FROM loja_carrinho WHERE empresa_id = ? AND parceiro_id = ? AND produto_id = ?')
       .bind(empresa.id, cliente.id, pid)
       .run();
+    return Astro.redirect(`/loja/${empCodigo}/carrinho`, 303);
   } else if (acao === 'atualizar') {
     const pid = Number(f.get('produto_id')) || 0;
     const qtd = parseNum(f.get('quantidade'), 0);
@@ -105,6 +106,7 @@ if (Astro.request.method === 'POST') {
           .run();
       }
     }
+    return Astro.redirect(`/loja/${empCodigo}/carrinho`, 303);
   } else if (acao === 'finalizar') {
     const obs = str(f, 'observacoes', 1000);
     const destinatarioNome = str(f, 'destinatario_nome', 140);

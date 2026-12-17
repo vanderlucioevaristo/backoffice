@@ -1,74 +1,212 @@
 ---
 import LojaLayout from '../../../layouts/LojaLayout.astro';
 import { db, getLojaEmpresa, hashPassword } from '../../../lib/auth';
-import { onlyDigits, str } from '../../../lib/validate';
+import { enviarEmailRecuperacaoSenhaCliente } from '../../../lib/email';
+import { str, validEmail } from '../../../lib/validate';
 
 const empCodigo = String(Astro.params.empresa ?? '').toLowerCase();
 const empresa = await getLojaEmpresa(empCodigo);
 if (!empresa) return new Response('Loja não encontrada.', { status: 404 });
 
+async function sha256Hex(text: string): Promise<string> {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function gerarTokenSeguro(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+const tokenUrl = (Astro.url.searchParams.get('token') ?? '').trim();
 let erro = '';
-let ok = false;
-let documento = '';
+let enviado = false;
+let redefinido = false;
 let email = '';
+let tokenValido: { token_hash: string; parceiro_id: number; email: string } | null = null;
+
+if (tokenUrl) {
+  const th = await sha256Hex(tokenUrl);
+  const agoraIso = new Date().toISOString();
+  tokenValido = await db()
+    .prepare(
+      `SELECT token_hash, parceiro_id, email
+         FROM recuperacao_senha_tokens
+        WHERE token_hash = ? AND empresa_id = ? AND usado_em IS NULL AND expira_em > ?`,
+    )
+    .bind(th, empresa.id, agoraIso)
+    .first<{ token_hash: string; parceiro_id: number; email: string }>();
+  if (!tokenValido) {
+    erro = 'Este link de redefinição é inválido ou expirou. Solicite um novo link informando seu e-mail.';
+  }
+}
 
 if (Astro.request.method === 'POST') {
   const f = await Astro.request.formData();
-  documento = onlyDigits(str(f, 'documento', 30));
-  email = str(f, 'email', 120).toLowerCase();
-  const nova = String(f.get('nova_senha') ?? '');
-  const conf = String(f.get('confirmar_senha') ?? '');
+  const acao = String(f.get('_acao') ?? 'solicitar');
 
-  if (!documento || !email) {
-    erro = 'Informe seu CPF/CNPJ e seu e-mail cadastrado.';
-  } else if (nova.length < 6) {
-    erro = 'A nova senha deve ter pelo menos 6 caracteres.';
-  } else if (nova !== conf) {
-    erro = 'A confirmação de senha não confere.';
-  } else {
-    const parceiro = await db()
-      .prepare(
-        `SELECT id FROM parceiros
-          WHERE empresa_id = ? AND eh_cliente = 1 AND ativo = 1
-            AND documento = ? AND lower(email) = ?`,
-      )
-      .bind(empresa.id, documento, email)
-      .first<{ id: number }>();
+  if (acao === 'redefinir') {
+    const tokenForm = str(f, 'token', 120);
+    const nova = String(f.get('nova_senha') ?? '');
+    const conf = String(f.get('confirmar_senha') ?? '');
+    const th = tokenForm ? await sha256Hex(tokenForm) : '';
+    const agoraIso = new Date().toISOString();
 
-    if (!parceiro) {
-      erro = 'CPF/CNPJ e e-mail não conferem com nenhum cadastro ativo nesta loja.';
+    const reg = th
+      ? await db()
+          .prepare(
+            `SELECT token_hash, parceiro_id, email
+               FROM recuperacao_senha_tokens
+              WHERE token_hash = ? AND empresa_id = ? AND usado_em IS NULL AND expira_em > ?`,
+          )
+          .bind(th, empresa.id, agoraIso)
+          .first<{ token_hash: string; parceiro_id: number; email: string }>()
+      : null;
+
+    if (!reg) {
+      erro = 'Este link de redefinição é inválido ou expirou. Solicite um novo link abaixo.';
+      tokenValido = null;
+    } else if (nova.length < 6) {
+      erro = 'A nova senha deve ter pelo menos 6 caracteres.';
+      tokenValido = reg;
+    } else if (nova !== conf) {
+      erro = 'A confirmação de senha não confere.';
+      tokenValido = reg;
     } else {
       await db()
         .prepare("UPDATE parceiros SET senha_hash = ?, atualizado_em = datetime('now') WHERE id = ? AND empresa_id = ?")
-        .bind(await hashPassword(nova), parceiro.id, empresa.id)
+        .bind(await hashPassword(nova), reg.parceiro_id, empresa.id)
         .run();
-      await db().prepare('DELETE FROM sessoes_clientes WHERE parceiro_id = ? AND empresa_id = ?').bind(parceiro.id, empresa.id).run();
-      ok = true;
+      await db()
+        .prepare("UPDATE recuperacao_senha_tokens SET usado_em = datetime('now') WHERE token_hash = ?")
+        .bind(reg.token_hash)
+        .run();
+      await db()
+        .prepare('DELETE FROM sessoes_clientes WHERE parceiro_id = ? AND empresa_id = ?')
+        .bind(reg.parceiro_id, empresa.id)
+        .run();
+      redefinido = true;
+      tokenValido = null;
+    }
+  } else {
+    email = str(f, 'email', 120).toLowerCase();
+    if (!email || !validEmail(email)) {
+      erro = 'Informe um endereço de e-mail válido.';
+    } else {
+      const parceiro = await db()
+        .prepare(
+          `SELECT id, nome, email
+             FROM parceiros
+            WHERE empresa_id = ? AND eh_cliente = 1 AND ativo = 1 AND lower(email) = ?
+            LIMIT 1`,
+        )
+        .bind(empresa.id, email)
+        .first<{ id: number; nome: string; email: string }>();
+
+      if (parceiro) {
+        const rawToken = gerarTokenSeguro();
+        const th = await sha256Hex(rawToken);
+        const expiraIso = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+
+        // Invalida tokens anteriores ainda não utilizados do mesmo cliente
+        await db()
+          .prepare('DELETE FROM recuperacao_senha_tokens WHERE empresa_id = ? AND parceiro_id = ?')
+          .bind(empresa.id, parceiro.id)
+          .run();
+
+        await db()
+          .prepare(
+            `INSERT INTO recuperacao_senha_tokens (token_hash, empresa_id, parceiro_id, email, expira_em)
+             VALUES (?, ?, ?, ?, ?)`,
+          )
+          .bind(th, empresa.id, parceiro.id, parceiro.email, expiraIso)
+          .run();
+
+        const link = `${Astro.url.origin}/loja/${empCodigo}/recuperar-senha?token=${encodeURIComponent(rawToken)}`;
+        await enviarEmailRecuperacaoSenhaCliente({
+          empresaId: empresa.id,
+          empresaNome: empresa.nome,
+          clienteNome: parceiro.nome,
+          destinatario: parceiro.email,
+          linkRedefinicao: link,
+        });
+      }
+
+      // Sempre exibe confirmação neutra (evita expor se o e-mail existe ou não na base)
+      enviado = true;
     }
   }
 }
 ---
 <LojaLayout title="Recuperar senha" empresa={empresa} bare>
-  <form method="post" class="card" style="max-width:440px;width:100%">
+  <div class="card" style="max-width:440px;width:100%">
     <h1>Recuperar senha</h1>
-    <p class="muted" style="margin-top:0;font-size:13px">
-      Confirme seu CPF/CNPJ e o e-mail informado no cadastro para definir uma nova senha.
-    </p>
+
     {erro && <div class="msg err">{erro}</div>}
-    {ok ? (
+
+    {redefinido ? (
       <div>
         <div class="msg ok">Sua senha foi redefinida com sucesso!</div>
-        <a class="btn" href={`/loja/${empCodigo}/login`} style="width:100%;text-align:center">Ir para o Login da Loja</a>
+        <a class="btn" href={`/loja/${empCodigo}/login`} style="width:100%;text-align:center">
+          Ir para o Login da Loja
+        </a>
+      </div>
+    ) : tokenValido ? (
+      <form method="post">
+        <input type="hidden" name="_acao" value="redefinir" />
+        <input type="hidden" name="token" value={tokenUrl} />
+        <p class="muted" style="margin-top:0;font-size:13px">
+          Defina uma nova senha de acesso para a conta <strong>{tokenValido.email}</strong>.
+        </p>
+        <p>
+          <label>Nova senha * (mín. 6 caracteres)</label>
+          <input name="nova_senha" type="password" minlength="6" required autocomplete="new-password" autofocus />
+        </p>
+        <p>
+          <label>Confirmar nova senha *</label>
+          <input name="confirmar_senha" type="password" minlength="6" required autocomplete="new-password" />
+        </p>
+        <button style="width:100%">Salvar nova senha</button>
+        <p class="muted" style="text-align:center;margin-bottom:0">
+          <a href={`/loja/${empCodigo}/login`}>← Voltar para o login</a>
+        </p>
+      </form>
+    ) : enviado ? (
+      <div>
+        <div class="msg ok">
+          Se o e-mail <strong>{email}</strong> estiver cadastrado em nossa loja, enviamos uma mensagem com as instruções e o link para redefinir sua senha.
+        </div>
+        <p class="muted" style="font-size:13px;margin-top:0">
+          Verifique sua caixa de entrada e também a pasta de spam/lixo eletrônico. O link tem validade de 30 minutos.
+        </p>
+        <a class="btn" href={`/loja/${empCodigo}/login`} style="width:100%;text-align:center">
+          Voltar para o Login
+        </a>
       </div>
     ) : (
-      <>
-        <p><label>CPF ou CNPJ *</label><input name="documento" value={documento} required inputmode="numeric" autofocus /></p>
-        <p><label>E-mail cadastrado *</label><input name="email" type="email" value={email} required /></p>
-        <p><label>Nova senha * (mín. 6 caracteres)</label><input name="nova_senha" type="password" minlength="6" required autocomplete="new-password" /></p>
-        <p><label>Confirmar nova senha *</label><input name="confirmar_senha" type="password" minlength="6" required autocomplete="new-password" /></p>
-        <button style="width:100%">Redefinir senha</button>
-        <p class="muted" style="text-align:center;margin-bottom:0"><a href={`/loja/${empCodigo}/login`}>← Voltar para o login</a></p>
-      </>
+      <form method="post">
+        <input type="hidden" name="_acao" value="solicitar" />
+        <p class="muted" style="margin-top:0;font-size:13px">
+          Informe o e-mail cadastrado na sua conta. Enviaremos uma mensagem com as instruções para redefinir sua senha.
+        </p>
+        <p>
+          <label for="inp-rec-email">E-mail *</label>
+          <input
+            id="inp-rec-email"
+            name="email"
+            type="email"
+            value={email}
+            placeholder="seu@email.com.br"
+            required
+            autocomplete="email"
+            autofocus
+          />
+        </p>
+        <button style="width:100%">Enviar instruções de recuperação</button>
+        <p class="muted" style="text-align:center;margin-bottom:0">
+          <a href={`/loja/${empCodigo}/login`}>← Voltar para o login</a>
+        </p>
+      </form>
     )}
-  </form>
+  </div>
 </LojaLayout>

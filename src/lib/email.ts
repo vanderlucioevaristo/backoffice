@@ -428,3 +428,145 @@ export async function enviarEmailTesteConfiguracao(params: {
     };
   }
 }
+
+export async function enviarEmailRecuperacaoSenhaCliente(params: {
+  empresaId: number;
+  empresaNome: string;
+  clienteNome: string;
+  destinatario: string;
+  linkRedefinicao: string;
+}): Promise<{ enviado: boolean; modo: 'API' | 'REGISTRADO'; detalhe: string }> {
+  const dest = String(params.destinatario ?? '').trim();
+  if (!dest || !dest.includes('@')) {
+    return { enviado: false, modo: 'REGISTRADO', detalhe: 'Destinatário inválido.' };
+  }
+
+  const empEmail = await db()
+    .prepare('SELECT resend_api_key, email_remetente, email_webhook_url FROM empresas WHERE id = ?')
+    .bind(params.empresaId)
+    .first<{
+      resend_api_key: string | null;
+      email_remetente: string | null;
+      email_webhook_url: string | null;
+    }>();
+
+  const runtimeEnv = env as unknown as Record<string, string | undefined>;
+  const resendKey = String(empEmail?.resend_api_key || runtimeEnv.RESEND_API_KEY || '').trim();
+  const emailFrom = String(empEmail?.email_remetente || runtimeEnv.EMAIL_FROM || 'onboarding@resend.dev').trim();
+  const webhookUrl = String(empEmail?.email_webhook_url || runtimeEnv.EMAIL_WEBHOOK_URL || '').trim();
+
+  const assunto = `[${params.empresaNome}] Instruções para redefinir sua senha`;
+  const linkEsc = escapeHtml(params.linkRedefinicao);
+  const corpoHtml = `<!doctype html>
+<html lang="pt-BR">
+<body style="margin:0;padding:24px;background:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#0f172a">
+  <div style="max-width:560px;margin:0 auto;background:#ffffff;border-radius:10px;border:1px solid #e2e8f0;padding:24px">
+    <h2 style="margin:0 0 12px;color:#1e40af">🔑 Redefinição de senha — ${escapeHtml(params.empresaNome)}</h2>
+    <p style="font-size:14px;line-height:1.55;color:#334155">
+      Olá, <strong>${escapeHtml(params.clienteNome || 'cliente')}</strong>!
+    </p>
+    <p style="font-size:14px;line-height:1.55;color:#334155">
+      Recebemos uma solicitação para redefinir a senha da sua conta na loja <strong>${escapeHtml(params.empresaNome)}</strong>.
+      Clique no botão abaixo para cadastrar uma nova senha (o link é válido por <strong>30 minutos</strong>):
+    </p>
+    <p style="margin:22px 0;text-align:center">
+      <a href="${linkEsc}" style="display:inline-block;padding:12px 22px;background:#2563eb;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:700;font-size:14px">
+        Redefinir minha senha
+      </a>
+    </p>
+    <p style="font-size:12px;color:#64748b;word-break:break-all">
+      Se o botão não abrir, copie e cole este endereço no navegador:<br />
+      <a href="${linkEsc}" style="color:#2563eb">${linkEsc}</a>
+    </p>
+    <p style="font-size:12px;color:#94a3b8;margin-top:18px;border-top:1px solid #e2e8f0;padding-top:12px">
+      Caso você não tenha solicitado a redefinição de senha, ignore este e-mail. Sua senha atual permanecerá inalterada.
+    </p>
+  </div>
+</body>
+</html>`;
+
+  const corpoTexto = [
+    `Olá, ${params.clienteNome || 'cliente'}!`,
+    '',
+    `Recebemos uma solicitação para redefinir sua senha em ${params.empresaNome}.`,
+    `Acesse o link abaixo (válido por 30 minutos) para criar uma nova senha:`,
+    params.linkRedefinicao,
+    '',
+    'Se você não fez esta solicitação, apenas ignore esta mensagem.',
+  ].join('\n');
+
+  let modo: 'API' | 'REGISTRADO' = 'REGISTRADO';
+  let detalhe = '';
+
+  try {
+    if (resendKey) {
+      const resp = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${resendKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: `${params.empresaNome} <${emailFrom}>`,
+          to: [dest],
+          subject: assunto,
+          html: corpoHtml,
+          text: corpoTexto,
+        }),
+      });
+      if (resp.ok) {
+        modo = 'API';
+        detalhe = `Instruções de recuperação enviadas via Resend para ${dest}.`;
+      } else {
+        const txt = await resp.text().catch(() => '');
+        detalhe = `Registrado (retorno Resend HTTP ${resp.status}: ${txt.slice(0, 120)})`;
+      }
+    } else if (webhookUrl) {
+      const resp = await fetch(webhookUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ to: dest, from: emailFrom, subject: assunto, html: corpoHtml, text: corpoTexto }),
+      });
+      if (resp.ok) {
+        modo = 'API';
+        detalhe = `Instruções de recuperação enviadas via Webhook para ${dest}.`;
+      } else {
+        detalhe = `Registrado (retorno Webhook HTTP ${resp.status})`;
+      }
+    } else {
+      const mcResp = await fetch('https://api.mailchannels.net/tx/v1/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          personalizations: [{ to: [{ email: dest, name: params.clienteNome }] }],
+          from: { email: emailFrom, name: params.empresaNome },
+          subject: assunto,
+          content: [
+            { type: 'text/plain', value: corpoTexto },
+            { type: 'text/html', value: corpoHtml },
+          ],
+        }),
+      }).catch(() => null);
+      if (mcResp && mcResp.ok) {
+        modo = 'API';
+        detalhe = `Instruções de recuperação enviadas via MailChannels para ${dest}.`;
+      } else {
+        detalhe = `Solicitação registrada para ${dest} (configure Resend/Webhook em Minha Loja para disparo automático).`;
+      }
+    }
+  } catch (e: any) {
+    detalhe = `Solicitação registrada para ${dest} (${e?.message || 'modo local'}).`;
+  }
+
+  await db()
+    .prepare(
+      `INSERT INTO email_notificacoes
+         (empresa_id, pedido_id, destinatario, assunto, corpo_html, corpo_texto, status_anterior, status_novo, status_envio, detalhe)
+       VALUES (?, NULL, ?, ?, ?, ?, 'RECUPERACAO_SENHA', 'SOLICITADO', 'ENVIADO', ?)`,
+    )
+    .bind(params.empresaId, dest, assunto, corpoHtml, corpoTexto, detalhe)
+    .run()
+    .catch(() => {});
+
+  return { enviado: true, modo, detalhe };
+}

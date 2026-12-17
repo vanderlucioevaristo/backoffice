@@ -485,6 +485,15 @@ export async function ensureSchema(): Promise<void> {
         xml_retorno TEXT,
         criado_em TEXT NOT NULL DEFAULT (datetime('now'))
       )`,
+      `CREATE TABLE IF NOT EXISTS recuperacao_senha_tokens (
+        token_hash TEXT PRIMARY KEY,
+        empresa_id INTEGER NOT NULL REFERENCES empresas(id) ON DELETE CASCADE,
+        parceiro_id INTEGER NOT NULL REFERENCES parceiros(id) ON DELETE CASCADE,
+        email TEXT NOT NULL,
+        expira_em TEXT NOT NULL,
+        usado_em TEXT,
+        criado_em TEXT NOT NULL DEFAULT (datetime('now'))
+      )`,
     ];
 
     for (const sql of tables) {
@@ -655,6 +664,7 @@ export async function ensureSchema(): Promise<void> {
       "ALTER TABLE loja_pedidos ADD COLUMN nfe_xml_envio TEXT",
       "ALTER TABLE loja_pedidos ADD COLUMN nfe_xml_retorno TEXT",
       "ALTER TABLE loja_pedidos ADD COLUMN nfe_emitida_em TEXT",
+      "ALTER TABLE parceiros ADD COLUMN inscricao_municipal TEXT",
     ];
     // Verifica colunas já existentes por tabela antes de rodar ALTER TABLE (evita queries desnecessárias no cold start D1)
     const colunasPorTabela = new Map<string, Set<string>>();

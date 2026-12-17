@@ -1,5 +1,6 @@
 ---
 import '../styles/global.css';
+import DocMaskScript from '../components/DocMaskScript.astro';
 import { IDLE_TIMEOUT_MS, type LojaEmpresa, type SessionClient } from '../lib/auth';
 import { iconeCategoriaLoja } from '../lib/empresa-service';
 import { formatDoc } from '../lib/validate';
@@ -66,6 +67,7 @@ const catHeaderText =
     <meta name="apple-mobile-web-app-title" content={empresa.nome} />
     <link rel="icon" href={empresa.loja_logo || `/loja/${empresa.codigo}/icon.svg`} />
     <link rel="apple-touch-icon" href={empresa.loja_logo || `/loja/${empresa.codigo}/icon.svg`} />
+    <DocMaskScript />
     <style is:global define:vars={{
       pr: primaryColor,
       topBg: headerBg,
@@ -231,8 +233,17 @@ const catHeaderText =
       .ml-user-links {
         display: flex;
         align-items: center;
-        gap: 16px;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+        row-gap: 6px;
+        column-gap: 14px;
         font-size: 13px;
+        max-width: 100%;
+      }
+      .ml-user-links > a,
+      .ml-user-links > form,
+      .ml-user-links > button {
+        white-space: nowrap;
       }
       .ml-cart-pill {
         display: inline-flex;
@@ -276,17 +287,22 @@ const catHeaderText =
 
       /* Área principal e cards estilo Mercado Livre */
       .ml-page {
+        width: 100%;
         max-width: 1320px;
-        margin: 18px auto 40px;
-        padding: 0 18px;
+        margin: 18px auto 32px;
+        padding: 0 18px 68px;
+      }
+      .ml-page .card {
+        max-width: 100%;
+        overflow-x: auto;
       }
       .prod-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
+        grid-template-columns: repeat(auto-fill, minmax(min(210px, 100%), 1fr));
         gap: 14px;
         align-items: stretch;
       }
-      @media (min-width: 960px) {
+      @media (min-width: 1180px) {
         .prod-grid {
           grid-template-columns: repeat(5, minmax(0, 1fr));
         }
@@ -890,6 +906,25 @@ const catHeaderText =
         cursor: pointer;
       }
 
+      /* Adequação intermediária para zoom elevado (125%–200%) e tablets */
+      @media (max-width: 1120px) {
+        .ml-top-row {
+          gap: 10px 14px;
+        }
+        .ml-search {
+          order: 3;
+          flex: 1 1 100%;
+          min-width: 0;
+          max-width: 100%;
+          border-radius: 6px;
+        }
+        .ml-user-links {
+          margin-left: auto;
+          column-gap: 12px;
+          row-gap: 6px;
+        }
+      }
+
       /* Responsividade para celulares e telas menores */
       @media (max-width: 768px) {
         .ml-header-inner {
@@ -910,7 +945,7 @@ const catHeaderText =
         .ml-search {
           order: 3;
           flex: 1 1 100%;
-          min-width: 100%;
+          min-width: 0;
           max-width: 100%;
           border-radius: 6px;
         }
@@ -919,9 +954,10 @@ const catHeaderText =
           font-size: 14px;
         }
         .ml-user-links {
-          gap: 10px;
+          gap: 6px 10px;
           font-size: 12px;
           margin-left: auto;
+          justify-content: flex-start;
         }
         .ml-nav-row {
           overflow-x: auto;
@@ -1130,7 +1166,7 @@ const catHeaderText =
               {empresa.agenda_ativa === 1 && (
                 <a href={`${baseUrl}/agenda`} style="font-weight:700">📅 {empresa.agenda_menu_texto || 'Agenda'}</a>
               )}
-              <a href={`${baseUrl}/meus-pedidos`}>Compras</a>
+              <a href={`${baseUrl}/meus-pedidos`}>Meus Pedidos</a>
               <a href={`${baseUrl}/carrinho`} class="ml-cart-pill">
                 <svg viewBox="0 0 24 24" aria-hidden="true">
                   <circle cx="9" cy="21" r="1.5" fill="#000000" />

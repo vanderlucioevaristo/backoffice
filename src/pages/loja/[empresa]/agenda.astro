@@ -724,8 +724,15 @@ function formatDataBr(ymd: string): string {
         };
       }
 
-      function atualizarGradeParaDuracao() {
+      function normalizarHoraValor(val) {
+        const m = /^(\d{1,2}):(\d{2})/.exec(String(val || '').trim());
+        if (!m) return '';
+        return String(Number(m[1])).padStart(2, '0') + ':' + m[2];
+      }
+
+      function atualizarGradeParaDuracao(ev) {
         const duracao = getDuracaoSelecionada();
+        const horaAtual = normalizarHoraValor(inpHora.value);
         const botoes = grade.querySelectorAll('.ag-slot');
         botoes.forEach((btn) => {
           const min = Number(btn.getAttribute('data-min'));
@@ -733,49 +740,63 @@ function formatDataBr(ymd: string): string {
           const statusEl = btn.querySelector('.status-txt');
           const aval = avaliarIntervalo(min, duracao);
 
-          btn.classList.remove('livre', 'ocupado', 'insuficiente');
+          btn.classList.remove('livre', 'ocupado', 'insuficiente', 'selecionado');
           if (aval.disponivel) {
             btn.classList.add('livre');
             btn.disabled = false;
+            const ehSelecionado = Boolean(horaAtual && horaAtual === hora);
+            if (ehSelecionado) {
+              btn.classList.add('selecionado');
+            }
             const txtVagas =
               aval.totalProfs > 1
                 ? ' (' + aval.vagasLivres + '/' + aval.totalProfs + ' vagas)'
                 : '';
             if (statusEl) {
-              statusEl.textContent =
-                inpHora.value === hora
-                  ? '✓ Selecionado (' + hora + '–' + minToHora(min + duracao) + ')'
-                  : '🟢 Disponível' + txtVagas;
+              statusEl.textContent = ehSelecionado
+                ? '✓ Selecionado (' + hora + '–' + minToHora(min + duracao) + ')'
+                : '🟢 Disponível' + txtVagas;
             }
           } else if (aval.motivo === 'OCUPADO') {
             btn.classList.add('ocupado');
-            btn.classList.remove('selecionado');
             btn.disabled = true;
             if (statusEl) statusEl.textContent = '🔒 Indisponível';
           } else {
             btn.classList.add('livre', 'insuficiente');
-            btn.classList.remove('selecionado');
             btn.disabled = true;
             if (statusEl) statusEl.textContent = '⏳ Tempo insuf. (' + duracao + 'm)';
           }
         });
 
-        if (inpHora.value) {
-          const partes = inpHora.value.split(':');
+        if (horaAtual) {
+          const partes = horaAtual.split(':');
           const m = Number(partes[0]) * 60 + Number(partes[1]);
           const avalSel = avaliarIntervalo(m, duracao);
           if (!avalSel.disponivel) {
-            inpHora.value = '';
+            if (resumo) {
+              resumo.style.color = '#dc2626';
+              resumo.textContent =
+                avalSel.motivo === 'TEMPO_INSUFICIENTE'
+                  ? '⚠️ O horário ' + horaAtual + ' não possui tempo suficiente antes do fim do expediente (' + duracao + ' min).'
+                  : '⚠️ O horário ' + horaAtual + ' está indisponível para o serviço selecionado.';
+            }
+            if (!ev || ev.type !== 'input') {
+              inpHora.value = '';
+            }
           } else if (resumo) {
+            resumo.style.color = '';
             resumo.textContent =
               'Horário selecionado: ' +
-              inpHora.value +
+              horaAtual +
               ' às ' +
               minToHora(m + duracao) +
               ' (duração de ' +
               duracao +
               ' minutos).';
           }
+        } else if (resumo) {
+          resumo.style.color = '';
+          resumo.textContent = 'Selecione um horário verde na grade ao lado para preencher automaticamente.';
         }
       }
 
@@ -784,8 +805,6 @@ function formatDataBr(ymd: string): string {
           if (btn.disabled) return;
           const hora = btn.getAttribute('data-hora');
           inpHora.value = hora;
-          grade.querySelectorAll('.ag-slot').forEach((b) => b.classList.remove('selecionado'));
-          btn.classList.add('selecionado');
           atualizarGradeParaDuracao();
         });
       });
@@ -797,6 +816,7 @@ function formatDataBr(ymd: string): string {
       if (selProf) {
         selProf.addEventListener('change', atualizarGradeParaDuracao);
       }
+      inpHora.addEventListener('input', atualizarGradeParaDuracao);
       inpHora.addEventListener('change', atualizarGradeParaDuracao);
       popularSelectProfissionais();
       atualizarGradeParaDuracao();

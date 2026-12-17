@@ -6,7 +6,7 @@ import {
   registrarFalhaTentativa,
   limparTentativasLogin,
 } from '../lib/empresa-service';
-import { onlyDigits, str } from '../lib/validate';
+import { formatDoc, onlyDigits, str } from '../lib/validate';
 
 if (Astro.locals.user) return Astro.redirect('/');
 
@@ -90,7 +90,20 @@ if (Astro.request.method === 'POST') {
         <p><label>Empresa (código) *</label><input name="empresa" value={empresa} required autofocus /></p>
         <p><label>Usuário (login) *</label><input name="login" value={login} required /></p>
         <p><label>Seu E-mail cadastrado *</label><input name="email" type="email" value={emailInformado} required placeholder="seu@email.com" /></p>
-        <p><label>Seu CPF cadastrado (11 dígitos) *</label><input name="cpf" value={cpfInformado} required inputmode="numeric" maxlength="14" placeholder="000.000.000-00" /></p>
+        <p>
+          <label for="inp-rec-cpf">Seu CPF cadastrado (somente números) *</label>
+          <input
+            id="inp-rec-cpf"
+            name="cpf"
+            value={formatDoc(cpfInformado)}
+            required
+            inputmode="numeric"
+            maxlength="14"
+            placeholder="Digite os 11 números do CPF"
+            autocomplete="off"
+          />
+          <small id="cpf-rec-feedback" style="display:none;font-size:11.5px;margin-top:3px;font-weight:600"></small>
+        </p>
         <p><label>Nova senha * (mín. 8 caracteres)</label><input name="nova_senha" type="password" minlength="8" required autocomplete="new-password" /></p>
         <p><label>Confirmar nova senha *</label><input name="confirmar_senha" type="password" minlength="8" required autocomplete="new-password" /></p>
         <button style="width:100%">Redefinir senha</button>
@@ -99,3 +112,13 @@ if (Astro.request.method === 'POST') {
     )}
   </form>
 </Layout>
+
+<script is:inline>
+  (function () {
+    const inpCpf = document.getElementById('inp-rec-cpf');
+    const fb = document.getElementById('cpf-rec-feedback');
+    if (inpCpf && window.DocMask) {
+      window.DocMask.bind(inpCpf, { mode: 'cpf', feedbackEl: fb });
+    }
+  })();
+</script>

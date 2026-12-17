@@ -1,5 +1,6 @@
 ---
 import '../styles/global.css';
+import DocMaskScript from '../components/DocMaskScript.astro';
 import { db } from '../lib/auth';
 import {
   contarNotificacoesAgendamentoBackoffice,
@@ -73,6 +74,7 @@ const movimentacoesAlerta = qtdPedidosNovos > 0 || qtdAgendamentosNovos > 0;
     <meta name="apple-mobile-web-app-title" content="Backoffice" />
     <link rel="icon" type="image/svg+xml" href="/icon-backoffice.svg" />
     <link rel="apple-touch-icon" href="/icon-backoffice.svg" />
+    <DocMaskScript />
     <style>
       .bell-link {
         position: relative;

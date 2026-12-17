@@ -1,0 +1,228 @@
+---
+---
+<script is:inline>
+  (function () {
+    if (window.DocMask) return;
+
+    function cleanDigits(raw, max) {
+      return String(raw || '').replace(/\D/g, '').slice(0, max);
+    }
+
+    function cleanAlnum(raw, max) {
+      return String(raw || '').toUpperCase().replace(/[^0-9A-Z]/g, '').slice(0, max);
+    }
+
+    function formatCpf(raw) {
+      const d = cleanDigits(raw, 11);
+      if (d.length <= 3) return d;
+      if (d.length <= 6) return d.slice(0, 3) + '.' + d.slice(3);
+      if (d.length <= 9) return d.slice(0, 3) + '.' + d.slice(3, 6) + '.' + d.slice(6);
+      return d.slice(0, 3) + '.' + d.slice(3, 6) + '.' + d.slice(6, 9) + '-' + d.slice(9, 11);
+    }
+
+    function formatCnpj(raw, allowAlnum) {
+      const c = allowAlnum ? cleanAlnum(raw, 14) : cleanDigits(raw, 14);
+      if (c.length <= 2) return c;
+      if (c.length <= 5) return c.slice(0, 2) + '.' + c.slice(2);
+      if (c.length <= 8) return c.slice(0, 2) + '.' + c.slice(2, 5) + '.' + c.slice(5);
+      if (c.length <= 12) return c.slice(0, 2) + '.' + c.slice(2, 5) + '.' + c.slice(5, 8) + '/' + c.slice(8);
+      return c.slice(0, 2) + '.' + c.slice(2, 5) + '.' + c.slice(5, 8) + '/' + c.slice(8, 12) + '-' + c.slice(12, 14);
+    }
+
+    function formatDoc(raw, mode, allowAlnum) {
+      const m = mode || 'auto';
+      if (m === 'cpf') return formatCpf(raw);
+      if (m === 'cnpj') return formatCnpj(raw, allowAlnum);
+      const cleaned = allowAlnum ? cleanAlnum(raw, 14) : cleanDigits(raw, 14);
+      if (!cleaned) return '';
+      if (cleaned.length <= 11 && /^\d+$/.test(cleaned)) return formatCpf(cleaned);
+      return formatCnpj(cleaned, allowAlnum);
+    }
+
+    function isValidCpf(raw) {
+      const d = String(raw || '').replace(/\D/g, '');
+      if (d.length !== 11 || /^(\d)\1+$/.test(d)) return false;
+      const calc = (len) => {
+        let sum = 0;
+        for (let i = 0; i < len; i++) sum += Number(d[i]) * (len + 1 - i);
+        const r = (sum * 10) % 11;
+        return r === 10 ? 0 : r;
+      };
+      return calc(9) === Number(d[9]) && calc(10) === Number(d[10]);
+    }
+
+    function isValidCnpj(raw, allowAlnum) {
+      const c = String(raw || '').toUpperCase().replace(/[^0-9A-Z]/g, '');
+      if (allowAlnum) {
+        if (c.length !== 14 || /^([0-9A-Z])\1+$/.test(c)) return false;
+        return /^[0-9A-Z]{12}\d{2}$/.test(c);
+      }
+      if (c.length !== 14 || !/^\d{14}$/.test(c) || /^(\d)\1+$/.test(c)) return false;
+      const calc = (len) => {
+        const w = len === 12 ? [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2] : [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
+        let sum = 0;
+        for (let i = 0; i < len; i++) sum += Number(c[i]) * w[i];
+        const r = sum % 11;
+        return r < 2 ? 0 : 11 - r;
+      };
+      return calc(12) === Number(c[12]) && calc(13) === Number(c[13]);
+    }
+
+    function bind(input, opts) {
+      if (!input) return { sync: () => {}, validate: () => true, clearFeedback: () => {} };
+      const cfg = opts || {};
+      const getMode = typeof cfg.getMode === 'function' ? cfg.getMode : () => cfg.mode || 'auto';
+      const isAlnum = typeof cfg.isAlnum === 'function' ? cfg.isAlnum : () => !!cfg.allowAlnum;
+      const fb = cfg.feedbackEl || null;
+      const validateOnBlur = cfg.validateOnBlur !== false;
+      const allowEmail = !!cfg.allowEmail;
+
+      function clearFeedback() {
+        input.style.borderColor = '';
+        input.setCustomValidity('');
+        if (fb) {
+          fb.style.display = 'none';
+          fb.textContent = '';
+        }
+      }
+
+      function stripCurrent() {
+        const mode = getMode();
+        const alnum = mode !== 'cpf' && isAlnum();
+        const max = mode === 'cpf' ? 11 : 14;
+        return alnum ? cleanAlnum(input.value, max) : cleanDigits(input.value, max);
+      }
+
+      function sync() {
+        if (allowEmail) return;
+        const mode = getMode();
+        const alnum = mode !== 'cpf' && isAlnum();
+        input.maxLength = mode === 'cpf' ? 14 : 18;
+        input.inputMode = alnum ? 'text' : 'numeric';
+        if (cfg.updatePlaceholder !== false) {
+          if (mode === 'cpf') input.placeholder = 'Digite os 11 números do CPF';
+          else if (mode === 'cnpj') input.placeholder = alnum ? 'Digite os 14 caracteres do CNPJ' : 'Digite os 14 números do CNPJ';
+          else input.placeholder = alnum ? 'Digite o CPF ou CNPJ (letras e números)' : 'Digite somente os números do CPF ou CNPJ';
+        }
+        const cleaned = stripCurrent();
+        if (!cleaned) {
+          input.value = '';
+          clearFeedback();
+          return;
+        }
+        if (document.activeElement === input) {
+          input.value = cleaned;
+        } else {
+          input.value = formatDoc(cleaned, mode, alnum);
+        }
+      }
+
+      function applyBlur(fromBlur) {
+        if (allowEmail) {
+          const raw = String(input.value || '').trim();
+          if (raw && !/@/.test(raw) && /^[\d.\-\/\s]+$/.test(raw)) {
+            const d = raw.replace(/\D/g, '');
+            if (d.length === 11) input.value = formatCpf(d);
+            else if (d.length === 14) input.value = formatCnpj(d, false);
+          }
+          return true;
+        }
+
+        const mode = getMode();
+        const alnum = mode !== 'cpf' && isAlnum();
+        const d = stripCurrent();
+        if (!d) {
+          input.value = '';
+          clearFeedback();
+          return true;
+        }
+        const effMode = mode === 'auto' ? (d.length <= 11 && /^\d+$/.test(d) ? 'cpf' : 'cnpj') : mode;
+        input.value = effMode === 'cpf' ? formatCpf(d) : formatCnpj(d, alnum);
+
+        if (!validateOnBlur) return true;
+
+        const ok = effMode === 'cpf' ? isValidCpf(d) : isValidCnpj(d, alnum);
+        if (!ok) {
+          const msg =
+            effMode === 'cpf'
+              ? 'CPF inválido. Informe os 11 números corretamente.'
+              : alnum
+                ? 'CNPJ inválido. Informe 12 caracteres (letras/números) + 2 dígitos verificadores.'
+                : 'CNPJ inválido. Informe os 14 números corretamente.';
+          input.style.borderColor = '#dc2626';
+          input.setCustomValidity(msg);
+          if (fb) {
+            fb.textContent = '✕ ' + msg;
+            fb.style.color = '#dc2626';
+            fb.style.display = 'block';
+          }
+          return false;
+        }
+
+        input.style.borderColor = '#16a34a';
+        input.setCustomValidity('');
+        if (fb) {
+          fb.textContent = effMode === 'cpf' ? '✓ CPF válido' : '✓ CNPJ válido';
+          fb.style.color = '#15803d';
+          fb.style.display = 'block';
+        }
+        if (fromBlur && typeof cfg.onBlurValid === 'function') {
+          cfg.onBlurValid(d, effMode);
+        }
+        return true;
+      }
+
+      input.addEventListener('focus', () => {
+        if (allowEmail) {
+          const raw = String(input.value || '').trim();
+          if (raw && !/@/.test(raw) && /^[\d.\-\/\s]+$/.test(raw)) {
+            const d = raw.replace(/\D/g, '');
+            if (d.length === 11 || d.length === 14) input.value = d;
+          }
+          return;
+        }
+        clearFeedback();
+        const cleaned = stripCurrent();
+        if (input.value !== cleaned) input.value = cleaned;
+      });
+
+      input.addEventListener('input', () => {
+        if (allowEmail) return;
+        const mode = getMode();
+        if (mode !== 'cpf' && typeof cfg.onAutoAlnum === 'function' && /[a-zA-Z]/.test(input.value) && !isAlnum()) {
+          cfg.onAutoAlnum();
+        }
+        const cleaned = stripCurrent();
+        if (input.value !== cleaned) input.value = cleaned;
+        clearFeedback();
+      });
+
+      input.addEventListener('blur', () => {
+        applyBlur(true);
+      });
+
+      // Formata valor inicial já carregado (se houver)
+      if (input.value && document.activeElement !== input) {
+        if (allowEmail) {
+          applyBlur(false);
+        } else {
+          const mode = getMode();
+          const alnum = mode !== 'cpf' && isAlnum();
+          const d = stripCurrent();
+          if (d) input.value = formatDoc(d, mode, alnum);
+        }
+      }
+
+      return { sync, validate: () => applyBlur(false), clearFeedback };
+    }
+
+    window.DocMask = {
+      formatCpf,
+      formatCnpj,
+      formatDoc,
+      isValidCpf,
+      isValidCnpj,
+      bind,
+    };
+  })();
+</script>

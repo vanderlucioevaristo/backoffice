@@ -48,8 +48,17 @@ if (Astro.request.method === 'POST') {
     .bind(produtoId, empresa.id)
     .first<{ id: number; nome: string; estoque_atual: number }>();
 
+  // Padrão PRG (Post/Redirect/Get): redireciona com 303 para que F5 nunca reenvie o POST nem duplique itens no carrinho (CT-008)
+  const redirectParams = new URLSearchParams();
+  const curCat = (Astro.url.searchParams.get('cat') ?? '').trim();
+  const curQ = (Astro.url.searchParams.get('q') ?? '').trim();
+  const curFav = Astro.url.searchParams.get('fav') === '1';
+  if (curCat) redirectParams.set('cat', curCat);
+  if (curQ) redirectParams.set('q', curQ);
+  if (curFav) redirectParams.set('fav', '1');
+
   if (!prod) {
-    msgErro = 'Este produto não está mais disponível em estoque.';
+    redirectParams.set('add', 'err');
   } else {
     const noCarrinho = await db()
       .prepare('SELECT quantidade FROM loja_carrinho WHERE empresa_id = ? AND parceiro_id = ? AND produto_id = ?')
@@ -70,11 +79,20 @@ if (Astro.request.method === 'POST') {
 
     await registrarInsercaoCarrinhoProduto(db(), empresa.id, prod.id, cliente.id);
 
-    msgOk = `"${prod.nome}" foi adicionado ao seu carrinho!`;
+    redirectParams.set('add', 'ok');
+    redirectParams.set('add_prod', prod.nome.slice(0, 120));
   }
+
+  return Astro.redirect(`/loja/${empCodigo}?${redirectParams.toString()}`, 303);
 }
 
 const sp = Astro.url.searchParams;
+if (sp.get('add') === 'ok') {
+  const nomeAdd = (sp.get('add_prod') ?? '').trim();
+  msgOk = nomeAdd ? `"${nomeAdd}" foi adicionado ao seu carrinho!` : 'Produto adicionado ao seu carrinho!';
+} else if (sp.get('add') === 'err') {
+  msgErro = 'Este produto não está mais disponível em estoque.';
+}
 const cat = (sp.get('cat') ?? '').trim();
 const q = (sp.get('q') ?? '').trim().slice(0, 80);
 const somenteFavoritos = sp.get('fav') === '1';
@@ -808,4 +826,14 @@ const baseUrl = `/loja/${empCodigo}`;
   dlg?.addEventListener('click', (e) => {
     if (e.target === dlg) dlg.close();
   });
+
+  // Limpa parâmetros de feedback (?add=ok&add_prod=...) da URL para que F5 mantenha a página limpa
+  try {
+    const u = new URL(window.location.href);
+    if (u.searchParams.has('add') || u.searchParams.has('add_prod')) {
+      u.searchParams.delete('add');
+      u.searchParams.delete('add_prod');
+      window.history.replaceState({}, '', u.pathname + (u.search ? u.search : '') + u.hash);
+    }
+  } catch {}
 </script>

@@ -570,6 +570,81 @@ describe('Cadastro de Empresa com Usuário (Banco Temporário Isolado)', () => {
     assert.equal(usrDepois.email, 'novo@loja.com');
   });
 
+  test('aceita CPF (MEI) de 11 dígitos no cadastro e na edição de empresas', async () => {
+    const cad = await registrarEmpresaComUsuario(ctx.d1, {
+      codigo: 'mei-loja',
+      razao: 'MEI VANDER EVARISTO',
+      fantasia: 'Loja do Vander',
+      cnpj: '529.982.247-25',
+      nome: 'Admin MEI',
+      email: 'mei@loja.com',
+      login: 'adminmei',
+      senha: 'SenhaForte123!',
+    });
+    assert.equal(cad.ok, true, cad.erro);
+
+    const emp = await ctx.d1
+      .prepare('SELECT cnpj FROM empresas WHERE id = ?')
+      .bind(cad.empresaId)
+      .first<{ cnpj: string }>();
+    assert.equal(emp.cnpj, '52998224725');
+    assert.equal(formatDoc(emp.cnpj), '529.982.247-25');
+
+    const upd = await atualizarCadastroEmpresa(ctx.d1, {
+      id: cad.empresaId!,
+      codigo: 'mei-loja',
+      razao: 'MEI VANDER EVARISTO ATUALIZADO',
+      cnpj: '111.444.777-35',
+      ativa: 1,
+    });
+    assert.equal(upd.ok, true, upd.erro);
+
+    const empDepois = await ctx.d1
+      .prepare('SELECT cnpj FROM empresas WHERE id = ?')
+      .bind(cad.empresaId)
+      .first<{ cnpj: string }>();
+    assert.equal(empDepois.cnpj, '11144477735');
+  });
+
+  test('rejeita CPF inválido ou com mais de 11 dígitos no cadastro e na edição de empresas', async () => {
+    const cadInvalido = await registrarEmpresaComUsuario(ctx.d1, {
+      codigo: 'mei-invalido',
+      razao: 'MEI INVALIDO',
+      cnpj: '529982247250',
+      nome: 'Admin',
+      login: 'admininvalido',
+      senha: 'SenhaForte123!',
+    });
+    assert.equal(cadInvalido.ok, false);
+    assert.match(cadInvalido.erro ?? '', /CPF|CNPJ/i);
+
+    const cad = await registrarEmpresaComUsuario(ctx.d1, {
+      codigo: 'mei-valido',
+      razao: 'MEI VALIDO',
+      cnpj: '52998224725',
+      nome: 'Admin',
+      login: 'adminvalido',
+      senha: 'SenhaForte123!',
+    });
+    assert.equal(cad.ok, true, cad.erro);
+
+    const upd = await atualizarCadastroEmpresa(ctx.d1, {
+      id: cad.empresaId!,
+      codigo: 'mei-valido',
+      razao: 'MEI VALIDO',
+      cnpj: '11144477735999',
+      ativa: 1,
+    });
+    assert.equal(upd.ok, false);
+    assert.match(upd.erro ?? '', /CPF|CNPJ/i);
+
+    const emp = await ctx.d1
+      .prepare('SELECT cnpj FROM empresas WHERE id = ?')
+      .bind(cad.empresaId)
+      .first<{ cnpj: string }>();
+    assert.equal(emp.cnpj, '52998224725');
+  });
+
   test('gera checkout integrado InfinitePay normalizando InfiniteTag ($handle) e convertendo itens + frete para centavos', () => {
     assert.equal(normalizarHandleInfinitePay('$MinhaLoja'), 'minhaloja');
     assert.equal(normalizarHandleInfinitePay('  $$vanderltda  '), 'vanderltda');

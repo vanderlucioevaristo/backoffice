@@ -187,7 +187,7 @@ const { results: empresas } = await db()
         />
       </div>
       <div class="c4">
-        <label for="inp-emp-cnpj">CNPJ (somente números)</label>
+        <label for="inp-emp-cnpj">CPF (MEI) ou CNPJ (somente números)</label>
         <div class="row" style="gap:6px">
           <input
             name="cnpj"
@@ -195,7 +195,7 @@ const { results: empresas } = await db()
             value={editandoEmp ? formatDoc(editandoEmp.cnpj) : formatDoc(v.cnpj ?? '')}
             inputmode="numeric"
             maxlength="18"
-            placeholder="Digite os 14 números do CNPJ"
+            placeholder="Digite os 11 números do CPF (MEI) ou os 14 do CNPJ"
             autocomplete="off"
           />
           <button type="button" class="btn sec sm" id="btn-busca-cnpj" style="white-space:nowrap">
@@ -313,7 +313,7 @@ const { results: empresas } = await db()
             <th>ID</th>
             <th>Código (`empresa`)</th>
             <th>Razão Social / Nome Fantasia</th>
-            <th>CNPJ</th>
+            <th>CPF / CNPJ</th>
             <th>Comissão (%)</th>
             <th>Usuários</th>
             <th>Loja Virtual</th>
@@ -399,14 +399,14 @@ const { results: empresas } = await db()
       const inpFantasia = document.getElementById('inp-emp-fantasia');
       const inpEmail = document.getElementById('inp-emp-email');
       if (inpCnpj && window.DocMask) {
-        window.DocMask.bind(inpCnpj, { mode: 'cnpj', feedbackEl: fbCnpj });
+        window.DocMask.bind(inpCnpj, { mode: 'auto', feedbackEl: fbCnpj });
       }
       if (!btn || !inpCnpj) return;
 
       btn.addEventListener('click', async () => {
         const doc = String(inpCnpj.value || '').replace(/[^0-9A-Za-z]/g, '');
-        if (doc.length !== 14) {
-          alert('Informe um CNPJ com 14 caracteres para consultar.');
+        if (doc.length !== 11 && doc.length !== 14) {
+          alert('Informe um CPF (11 dígitos) ou CNPJ (14 caracteres) para consultar.');
           return;
         }
         btn.disabled = true;
@@ -415,14 +415,14 @@ const { results: empresas } = await db()
           const resp = await fetch('/api/consulta-doc?doc=' + encodeURIComponent(doc));
           const data = await resp.json();
           if (!resp.ok || data.erro) {
-            alert(data.erro || 'Não foi possível consultar este CNPJ.');
+            alert(data.erro || 'Não foi possível consultar este documento.');
           } else {
             if (data.nome && inpRazao) inpRazao.value = data.nome;
             if (data.nome_fantasia && inpFantasia) inpFantasia.value = data.nome_fantasia;
             if (data.email && inpEmail && !inpEmail.value) inpEmail.value = data.email;
           }
         } catch {
-          alert('Erro ao consultar CNPJ.');
+          alert('Erro ao consultar CPF/CNPJ.');
         } finally {
           btn.disabled = false;
           btn.textContent = '🔍 Consultar';

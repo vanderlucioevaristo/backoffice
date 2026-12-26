@@ -1,4 +1,4 @@
-import { cleanDoc, onlyDigits, validCNPJ, validEmail } from './validate.ts';
+import { cleanDoc, onlyDigits, validCPF, validCNPJ, validEmail } from './validate.ts';
 
 const ITERATIONS = 100_000;
 const enc = new TextEncoder();
@@ -24,6 +24,26 @@ async function hashSenhaPbkdf2(password: string): Promise<string> {
     256,
   );
   return `pbkdf2$${ITERATIONS}$${toB64(salt)}$${toB64(hash)}`;
+}
+
+function normalizarDocumentoEmpresa(raw: string): { ok: true; doc: string } | { ok: false; erro: string } {
+  const doc = cleanDoc(String(raw ?? '').trim());
+  if (!doc) return { ok: true, doc: '' };
+  if (/[A-Z]/.test(doc)) {
+    if (!validCNPJ(doc, true)) return { ok: false, erro: 'CNPJ inválido.' };
+    return { ok: true, doc };
+  }
+  const digits = onlyDigits(doc);
+  if (digits.length <= 11) {
+    if (!validCPF(digits)) {
+      return { ok: false, erro: 'CPF inválido. Informe os 11 dígitos do CPF (MEI) ou os 14 do CNPJ.' };
+    }
+    return { ok: true, doc: digits };
+  }
+  if (!validCNPJ(digits)) {
+    return { ok: false, erro: 'CNPJ inválido. Informe os 11 dígitos do CPF (MEI) ou os 14 do CNPJ.' };
+  }
+  return { ok: true, doc: digits };
 }
 
 export interface DadosCadastroEmpresa {
@@ -58,7 +78,8 @@ export async function registrarEmpresaComUsuario(
   const codigo = String(dados.codigo ?? '').trim().toLowerCase().slice(0, 30);
   const razao = String(dados.razao ?? '').trim().slice(0, 200);
   const fantasia = String(dados.fantasia ?? '').trim().slice(0, 200);
-  const cnpj = cleanDoc(String(dados.cnpj ?? '').trim());
+  const docEmpresa = normalizarDocumentoEmpresa(dados.cnpj ?? '');
+  const cnpj = docEmpresa.ok ? docEmpresa.doc : '';
   const nome = String(dados.nome ?? '').trim().slice(0, 200);
   const email = String(dados.email ?? '').trim().slice(0, 200);
   const login = String(dados.login ?? '').trim().toLowerCase().slice(0, 40);
@@ -70,8 +91,8 @@ export async function registrarEmpresaComUsuario(
   if (!razao || !nome || !login) {
     return { ok: false, erro: 'Preencha os campos obrigatórios.' };
   }
-  if (cnpj && !validCNPJ(cnpj, /[A-Z]/.test(cnpj))) {
-    return { ok: false, erro: 'CNPJ inválido.' };
+  if (!docEmpresa.ok) {
+    return { ok: false, erro: docEmpresa.erro };
   }
   if (email && !validEmail(email)) {
     return { ok: false, erro: 'E-mail inválido.' };
@@ -130,7 +151,8 @@ export async function atualizarCadastroEmpresa(
   const codigo = String(dados.codigo ?? '').trim().toLowerCase().slice(0, 30);
   const razao = String(dados.razao ?? '').trim().slice(0, 200);
   const fantasia = String(dados.fantasia ?? '').trim().slice(0, 200);
-  const cnpj = cleanDoc(String(dados.cnpj ?? '').trim());
+  const docEmpresa = normalizarDocumentoEmpresa(dados.cnpj ?? '');
+  const cnpj = docEmpresa.ok ? docEmpresa.doc : '';
   const ativa = dados.ativa === 0 ? 0 : 1;
 
   if (!id) {
@@ -142,8 +164,8 @@ export async function atualizarCadastroEmpresa(
   if (!razao) {
     return { ok: false, erro: 'Informe a Razão Social da empresa.' };
   }
-  if (cnpj && !validCNPJ(cnpj, /[A-Z]/.test(cnpj))) {
-    return { ok: false, erro: 'CNPJ inválido.' };
+  if (!docEmpresa.ok) {
+    return { ok: false, erro: docEmpresa.erro };
   }
 
   const dup = await database

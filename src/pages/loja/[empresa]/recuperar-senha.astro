@@ -1,44 +1,26 @@
 ---
 import LojaLayout from '../../../layouts/LojaLayout.astro';
-import { db, getLojaEmpresa, hashPassword } from '../../../lib/auth';
-import { enviarEmailRecuperacaoSenhaCliente } from '../../../lib/email';
+import { db, getLojaEmpresa } from '../../../lib/auth';
+import {
+  buscarTokenValido,
+  redefinirSenhaComToken,
+  solicitarRecuperacaoSenhaCliente,
+} from '../../../lib/loja-recuperacao';
 import { str, validEmail } from '../../../lib/validate';
 
 const empCodigo = String(Astro.params.empresa ?? '').toLowerCase();
 const empresa = await getLojaEmpresa(empCodigo);
 if (!empresa) return new Response('Loja não encontrada.', { status: 404 });
 
-async function sha256Hex(text: string): Promise<string> {
-  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
-  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-function gerarTokenSeguro(): string {
-  const bytes = crypto.getRandomValues(new Uint8Array(32));
-  return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
-
 const tokenUrl = (Astro.url.searchParams.get('token') ?? '').trim();
 let erro = '';
 let enviado = false;
 let redefinido = false;
 let email = '';
-let tokenValido: { token_hash: string; parceiro_id: number; email: string } | null = null;
+let tokenValido = await buscarTokenValido(db(), empresa.id, tokenUrl);
 
-if (tokenUrl) {
-  const th = await sha256Hex(tokenUrl);
-  const agoraIso = new Date().toISOString();
-  tokenValido = await db()
-    .prepare(
-      `SELECT token_hash, parceiro_id, email
-         FROM recuperacao_senha_tokens
-        WHERE token_hash = ? AND empresa_id = ? AND usado_em IS NULL AND expira_em > ?`,
-    )
-    .bind(th, empresa.id, agoraIso)
-    .first<{ token_hash: string; parceiro_id: number; email: string }>();
-  if (!tokenValido) {
-    erro = 'Este link de redefinição é inválido ou expirou. Solicite um novo link informando seu e-mail.';
-  }
+if (tokenUrl && !tokenValido) {
+  erro = 'Este link de redefinição é inválido ou expirou. Solicite um novo link informando seu e-mail.';
 }
 
 if (Astro.request.method === 'POST') {
@@ -47,92 +29,26 @@ if (Astro.request.method === 'POST') {
 
   if (acao === 'redefinir') {
     const tokenForm = str(f, 'token', 120);
-    const nova = String(f.get('nova_senha') ?? '');
-    const conf = String(f.get('confirmar_senha') ?? '');
-    const th = tokenForm ? await sha256Hex(tokenForm) : '';
-    const agoraIso = new Date().toISOString();
-
-    const reg = th
-      ? await db()
-          .prepare(
-            `SELECT token_hash, parceiro_id, email
-               FROM recuperacao_senha_tokens
-              WHERE token_hash = ? AND empresa_id = ? AND usado_em IS NULL AND expira_em > ?`,
-          )
-          .bind(th, empresa.id, agoraIso)
-          .first<{ token_hash: string; parceiro_id: number; email: string }>()
-      : null;
-
-    if (!reg) {
-      erro = 'Este link de redefinição é inválido ou expirou. Solicite um novo link abaixo.';
-      tokenValido = null;
-    } else if (nova.length < 6) {
-      erro = 'A nova senha deve ter pelo menos 6 caracteres.';
-      tokenValido = reg;
-    } else if (nova !== conf) {
-      erro = 'A confirmação de senha não confere.';
-      tokenValido = reg;
-    } else {
-      await db()
-        .prepare("UPDATE parceiros SET senha_hash = ?, atualizado_em = datetime('now') WHERE id = ? AND empresa_id = ?")
-        .bind(await hashPassword(nova), reg.parceiro_id, empresa.id)
-        .run();
-      await db()
-        .prepare("UPDATE recuperacao_senha_tokens SET usado_em = datetime('now') WHERE token_hash = ?")
-        .bind(reg.token_hash)
-        .run();
-      await db()
-        .prepare('DELETE FROM sessoes_clientes WHERE parceiro_id = ? AND empresa_id = ?')
-        .bind(reg.parceiro_id, empresa.id)
-        .run();
+    const res = await redefinirSenhaComToken(
+      db(),
+      empresa,
+      tokenForm,
+      String(f.get('nova_senha') ?? ''),
+      String(f.get('confirmar_senha') ?? ''),
+    );
+    if (res.ok) {
       redefinido = true;
       tokenValido = null;
+    } else {
+      erro = res.erro;
+      tokenValido = await buscarTokenValido(db(), empresa.id, tokenForm);
     }
   } else {
     email = str(f, 'email', 120).toLowerCase();
     if (!email || !validEmail(email)) {
       erro = 'Informe um endereço de e-mail válido.';
     } else {
-      const parceiro = await db()
-        .prepare(
-          `SELECT id, nome, email
-             FROM parceiros
-            WHERE empresa_id = ? AND eh_cliente = 1 AND ativo = 1 AND lower(email) = ?
-            LIMIT 1`,
-        )
-        .bind(empresa.id, email)
-        .first<{ id: number; nome: string; email: string }>();
-
-      if (parceiro) {
-        const rawToken = gerarTokenSeguro();
-        const th = await sha256Hex(rawToken);
-        const expiraIso = new Date(Date.now() + 30 * 60 * 1000).toISOString();
-
-        // Invalida tokens anteriores ainda não utilizados do mesmo cliente
-        await db()
-          .prepare('DELETE FROM recuperacao_senha_tokens WHERE empresa_id = ? AND parceiro_id = ?')
-          .bind(empresa.id, parceiro.id)
-          .run();
-
-        await db()
-          .prepare(
-            `INSERT INTO recuperacao_senha_tokens (token_hash, empresa_id, parceiro_id, email, expira_em)
-             VALUES (?, ?, ?, ?, ?)`,
-          )
-          .bind(th, empresa.id, parceiro.id, parceiro.email, expiraIso)
-          .run();
-
-        const link = `${Astro.url.origin}/loja/${empCodigo}/recuperar-senha?token=${encodeURIComponent(rawToken)}`;
-        await enviarEmailRecuperacaoSenhaCliente({
-          empresaId: empresa.id,
-          empresaNome: empresa.nome,
-          clienteNome: parceiro.nome,
-          destinatario: parceiro.email,
-          linkRedefinicao: link,
-        });
-      }
-
-      // Sempre exibe confirmação neutra (evita expor se o e-mail existe ou não na base)
+      await solicitarRecuperacaoSenhaCliente(db(), empresa, email, Astro.url.origin, '/loja');
       enviado = true;
     }
   }

@@ -15,7 +15,7 @@ async function sha256Hex(s: string): Promise<string> {
   return toHex(await crypto.subtle.digest('SHA-256', enc.encode(s)));
 }
 
-async function hashSenhaPbkdf2(password: string): Promise<string> {
+export async function hashSenhaPbkdf2(password: string): Promise<string> {
   const salt = crypto.getRandomValues(new Uint8Array(16));
   const key = await crypto.subtle.importKey('raw', enc.encode(password), 'PBKDF2', false, ['deriveBits']);
   const hash = await crypto.subtle.deriveBits(
@@ -3204,8 +3204,9 @@ export function gerarManifestoPwaLoja(empresa: {
   cor_secundaria?: string | null;
   cor_fundo?: string | null;
   loja_logo?: string | null;
-}) {
+}, prefixo = '/loja') {
   const codigo = String(empresa.codigo ?? '').toLowerCase();
+  const basePath = `${prefixo}/${codigo}`;
   const nome = String(empresa.nome || 'Loja Virtual').trim();
   const shortName = nome.length > 15 ? nome.slice(0, 15).trim() : nome;
   const themeColor =
@@ -3215,7 +3216,7 @@ export function gerarManifestoPwaLoja(empresa: {
   const bgColor =
     !empresa.cor_fundo || empresa.cor_fundo === '#f4f6f9' ? '#ebebeb' : empresa.cor_fundo;
 
-  const iconUrl = `/loja/${codigo}/icon.svg`;
+  const iconUrl = `${basePath}/icon.svg`;
   const icons: Array<{ src: string; sizes: string; type: string; purpose?: string }> = [
     {
       src: iconUrl,
@@ -3241,12 +3242,12 @@ export function gerarManifestoPwaLoja(empresa: {
   }
 
   return {
-    id: `/loja/${codigo}`,
+    id: basePath,
     name: nome,
     short_name: shortName,
     description: `Aplicativo oficial da loja ${nome}`,
-    start_url: `/loja/${codigo}`,
-    scope: `/loja/${codigo}`,
+    start_url: basePath,
+    scope: basePath,
     display: 'standalone',
     orientation: 'portrait-primary',
     background_color: bgColor,

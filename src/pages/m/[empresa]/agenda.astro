@@ -1,0 +1,343 @@
+---
+import MobileLojaLayout from '../../../layouts/MobileLojaLayout.astro';
+import { db } from '../../../lib/auth';
+import {
+  criarAgendamentoLoja,
+  DIAS_SEMANA_LABELS,
+  horaParaMinutos,
+  listarVisaoAgendaCliente,
+  minutosParaHora,
+  parseAgendaCamposConfig,
+  verificarDiaFuncionamentoAgenda,
+} from '../../../lib/empresa-service';
+import { contextoMobile, redirectLoginMobile } from '../../../lib/loja-mobile';
+import { formatMoney, str } from '../../../lib/validate';
+
+const empCodigo = String(Astro.params.empresa ?? '').toLowerCase();
+const ctx = await contextoMobile(empCodigo, Astro.cookies);
+if (!ctx.empresa) return new Response('Loja não encontrada.', { status: 404 });
+const { empresa, cliente, tokenInvalido, qtdCarrinho } = ctx;
+if (!cliente) return redirectLoginMobile(empCodigo, tokenInvalido);
+
+const base = `/m/${empCodigo}`;
+const hojeDate = new Date(Date.now() - new Date().getTimezoneOffset() * 60000);
+const hojeYmd = hojeDate.toISOString().slice(0, 10);
+const diasSemanaCfg = empresa.agenda_dias_semana ?? '1,2,3,4,5';
+const datasFechadasCfg = empresa.agenda_datas_fechadas ?? null;
+const camposPersonalizadosAtivos = parseAgendaCamposConfig(empresa.agenda_campos_config).filter((c) => c.ativo);
+
+const paramData = Astro.url.searchParams.get('data');
+let dataSel = paramData ?? hojeYmd;
+if (!/^\d{4}-\d{2}-\d{2}$/.test(dataSel) || dataSel < hojeYmd) dataSel = hojeYmd;
+if (!paramData && Astro.request.method === 'GET') {
+  for (let i = 0; i < 14; i++) {
+    const dt = new Date(hojeDate.getTime() + i * 86400000).toISOString().slice(0, 10);
+    if (verificarDiaFuncionamentoAgenda(dt, diasSemanaCfg, datasFechadasCfg).aberto) {
+      dataSel = dt;
+      break;
+    }
+  }
+}
+
+let msgOk = '';
+let msgErro = '';
+
+if (Astro.request.method === 'POST' && empresa.agenda_ativa === 1) {
+  const f = await Astro.request.formData();
+  const acao = String(f.get('_acao') ?? 'agendar');
+  if (acao === 'cancelar_meu') {
+    const agId = Number(f.get('agendamento_id')) || 0;
+    await db()
+      .prepare(
+        `UPDATE agendamentos
+            SET status = 'CANCELADO'
+          WHERE id = ? AND empresa_id = ? AND parceiro_id = ? AND status IN ('AGENDADO', 'CONFIRMADO')`,
+      )
+      .bind(agId, empresa.id, cliente.id)
+      .run();
+    msgOk = 'Seu agendamento foi cancelado e o horário foi liberado.';
+  } else {
+    const dataForm = String(f.get('data') ?? dataSel).trim();
+    if (dataForm >= hojeYmd) dataSel = dataForm;
+    const res = await criarAgendamentoLoja(db(), {
+      empresaId: empresa.id,
+      parceiroId: cliente.id,
+      servicoId: Number(f.get('servico_id')) || 0,
+      profissionalId: Number(f.get('profissional_id')) || null,
+      data: dataSel,
+      horaInicio: String(f.get('hora_inicio') ?? '').trim(),
+      observacoes: str(f, 'observacoes', 400),
+      camposPersonalizados: camposPersonalizadosAtivos
+        .map((c) => ({ id: c.id, label: c.label, valor: str(f, `campo_pers_${c.id}`, 200) }))
+        .filter((c) => c.valor.length > 0),
+      expedienteInicio: empresa.agenda_inicio || '08:00',
+      expedienteFim: empresa.agenda_fim || '18:00',
+      diasSemanaFuncionamento: diasSemanaCfg,
+      datasFechadas: datasFechadasCfg,
+    });
+    if (res.ok) {
+      const txtProf = res.profissionalNome ? ` com ${res.profissionalNome}` : '';
+      msgOk = `Confirmado para ${dataSel.split('-').reverse().join('/')} das ${res.horaInicio} às ${res.horaFim}${txtProf}!`;
+    } else {
+      msgErro = res.erro || 'Não foi possível realizar o agendamento.';
+    }
+  }
+}
+
+const { results: servicos } = await db()
+  .prepare('SELECT id, nome, descricao, duracao_minutos, preco FROM servicos WHERE empresa_id = ? AND ativo = 1 ORDER BY nome ASC')
+  .bind(empresa.id)
+  .all<{ id: number; nome: string; descricao: string | null; duracao_minutos: number; preco: number }>();
+
+const { results: profissionais } = await db()
+  .prepare('SELECT id, nome, especialidade FROM profissionais WHERE empresa_id = ? AND ativo = 1 ORDER BY nome COLLATE NOCASE ASC')
+  .bind(empresa.id)
+  .all<{ id: number; nome: string; especialidade: string | null }>();
+
+const { results: vinculos } = await db()
+  .prepare('SELECT servico_id, profissional_id FROM servicos_profissionais WHERE empresa_id = ?')
+  .bind(empresa.id)
+  .all<{ servico_id: number; profissional_id: number }>();
+
+const profPorServico: Record<number, Array<{ id: number; nome: string }>> = {};
+for (const s of servicos) {
+  const vs = vinculos.filter((v) => Number(v.servico_id) === s.id);
+  profPorServico[s.id] = vs.length > 0
+    ? profissionais.filter((p) => vs.some((v) => Number(v.profissional_id) === p.id))
+    : [...profissionais];
+}
+
+const statusDia = verificarDiaFuncionamentoAgenda(dataSel, diasSemanaCfg, datasFechadasCfg);
+const ocupacoesDia = statusDia.aberto
+  ? await listarVisaoAgendaCliente(db(), { empresaId: empresa.id, parceiroId: cliente.id, data: dataSel })
+  : [];
+const inicioMin = horaParaMinutos(empresa.agenda_inicio || '08:00');
+const fimMin = horaParaMinutos(empresa.agenda_fim || '18:00');
+const passoMin = Math.max(10, Number(empresa.agenda_intervalo_min) || 30);
+const horarios: string[] = [];
+if (statusDia.aberto && inicioMin >= 0 && fimMin > inicioMin) {
+  for (let m = inicioMin; m < fimMin; m += passoMin) {
+    const fimBloco = Math.min(fimMin, m + passoMin);
+    const livre = !ocupacoesDia.some((oc) => horaParaMinutos(oc.horaInicio) < fimBloco && horaParaMinutos(oc.horaFim) > m);
+    if (livre) horarios.push(minutosParaHora(m));
+  }
+}
+
+const { results: meusAgendamentos } = await db()
+  .prepare(
+    `SELECT a.id, a.data, a.hora_inicio, a.hora_fim, a.preco, a.status, s.nome AS servico_nome,
+            pr.nome AS profissional_nome
+       FROM agendamentos a
+       JOIN servicos s ON s.id = a.servico_id AND s.empresa_id = a.empresa_id
+       LEFT JOIN profissionais pr ON pr.id = a.profissional_id AND pr.empresa_id = a.empresa_id
+      WHERE a.empresa_id = ? AND a.parceiro_id = ?
+      ORDER BY a.data DESC, a.hora_inicio DESC
+      LIMIT 20`,
+  )
+  .bind(empresa.id, cliente.id)
+  .all<{
+    id: number;
+    data: string;
+    hora_inicio: string;
+    hora_fim: string;
+    preco: number;
+    status: string;
+    servico_nome: string;
+    profissional_nome: string | null;
+  }>();
+
+const diasProximos = Array.from({ length: 7 }, (_, i) => {
+  const dt = new Date(hojeDate.getTime() + i * 86400000).toISOString().slice(0, 10);
+  return {
+    ymd: dt,
+    dia: dt.slice(8, 10),
+    semana: DIAS_SEMANA_LABELS.find((d) => String(d.valor) === String(new Date(dt + 'T12:00:00').getDay()))?.curto ?? '',
+    aberto: verificarDiaFuncionamentoAgenda(dt, diasSemanaCfg, datasFechadasCfg).aberto,
+  };
+});
+---
+<MobileLojaLayout title="Agenda" empresa={empresa} cliente={cliente} qtdCarrinho={qtdCarrinho} abaAtiva="perfil">
+  <div class="m-topo"><h1>📅 Agendar horário</h1></div>
+
+  {empresa.agenda_ativa !== 1 ? (
+    <div class="m-card m-vazio">
+      <strong>Agenda indisponível</strong>
+      <span class="m-muted">Esta loja não possui agendamentos ativos no momento.</span>
+    </div>
+  ) : (
+    <>
+      {(msgOk || msgErro) && <div class:list={['m-alert', msgErro ? 'm-alert-err' : 'm-alert-ok']}>{msgErro || msgOk}</div>}
+
+      <div class="m-datas">
+        {diasProximos.map((d) => (
+          <a
+            href={`${base}/agenda?data=${d.ymd}`}
+            class:list={['m-dia', { ativo: d.ymd === dataSel, fechado: !d.aberto }]}
+          >
+            <small>{d.semana}</small>
+            <strong>{d.dia}</strong>
+          </a>
+        ))}
+      </div>
+      <form method="get" action={`${base}/agenda`} class="m-data-custom">
+        <input type="date" name="data" value={dataSel} min={hojeYmd} class="m-input" />
+        <button class="m-btn m-btn-outline" type="submit">Ir</button>
+      </form>
+
+      {meusAgendamentos.length > 0 && (
+        <section class="m-section">
+          <div class="m-sec-head">Meus agendamentos</div>
+          <div class="m-lista-meus">
+            {meusAgendamentos.map((a) => (
+              <div class="m-card m-meu">
+                <div class="m-meu-head">
+                  <strong>{a.servico_nome}</strong>
+                  <span class:list={['m-status', a.status.toLowerCase()]}>{a.status}</span>
+                </div>
+                <div class="m-muted" style="font-size:12px">
+                  {a.data.split('-').reverse().join('/')} · {a.hora_inicio}–{a.hora_fim}
+                  {a.profissional_nome ? ` · ${a.profissional_nome}` : ''}
+                </div>
+                {['AGENDADO', 'CONFIRMADO'].includes(a.status) && (
+                  <form method="post" action={`${base}/agenda`}>
+                    <input type="hidden" name="_acao" value="cancelar_meu" />
+                    <input type="hidden" name="agendamento_id" value={a.id} />
+                    <button type="submit" class="m-cancelar">Cancelar</button>
+                  </form>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
+      {!statusDia.aberto ? (
+        <div class="m-alert m-alert-err">{statusDia.motivo || 'A loja não funciona nesta data.'}</div>
+      ) : servicos.length === 0 ? (
+        <div class="m-card m-vazio"><span class="m-muted">Nenhum serviço disponível para agendamento.</span></div>
+      ) : (
+        <form method="post" action={`${base}/agenda`} class="m-card m-form">
+          <input type="hidden" name="data" value={dataSel} />
+          <div class="m-sec-head">Novo agendamento · {dataSel.split('-').reverse().join('/')}</div>
+
+          <label class="m-field">
+            Serviço
+            <select class="m-select" name="servico_id" id="servicoSel" required>
+              <option value="">Selecione um serviço</option>
+              {servicos.map((s) => (
+                <option value={s.id} data-profs={JSON.stringify(profPorServico[s.id] || [])}>
+                  {s.nome} · {s.duracao_minutos}min · {formatMoney(s.preco)}
+                </option>
+              ))}
+            </select>
+          </label>
+
+          <label class="m-field" id="wrapProf" style="display:none">
+            Profissional
+            <select class="m-select" name="profissional_id" id="profSel">
+              <option value="">Qualquer profissional disponível</option>
+            </select>
+          </label>
+
+          {camposPersonalizadosAtivos.length > 0 && (
+            <div class="m-campos-pers">
+              {camposPersonalizadosAtivos.map((c) => (
+                <label class="m-field">
+                  {c.label}
+                  <input class="m-input" name={`campo_pers_${c.id}`} />
+                </label>
+              ))}
+            </div>
+          )}
+
+          <div class="m-field">
+            Horário disponível
+            {horarios.length === 0 ? (
+              <div class="m-alert m-alert-err">Sem horários livres nesta data. Escolha outro dia.</div>
+            ) : (
+              <div class="m-horarios">
+                {horarios.map((h, i) => (
+                  <label class:list={['m-hora', { ativo: i === 0 }]}>
+                    <input type="radio" name="hora_inicio" value={h} checked={i === 0} required />
+                    {h}
+                  </label>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <label class="m-field">
+            Observações
+            <textarea class="m-textarea" name="observacoes" maxlength="400"></textarea>
+          </label>
+
+          <button class="m-btn" style="width:100%" type="submit" disabled={horarios.length === 0}>Confirmar agendamento</button>
+        </form>
+      )}
+    </>
+  )}
+</MobileLojaLayout>
+
+<style>
+  .m-topo h1 { margin: 0 0 12px; font-size: 21px; }
+  .m-datas { display: flex; gap: 7px; overflow-x: auto; padding-bottom: 10px; scrollbar-width: none; }
+  .m-datas::-webkit-scrollbar { display: none; }
+  .m-dia {
+    flex: none;
+    width: 52px;
+    padding: 8px 4px;
+    border-radius: 13px;
+    background: #fff;
+    border: 1px solid #e5e7eb;
+    text-align: center;
+    text-decoration: none;
+    color: var(--mTx);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .m-dia small { font-size: 10px; color: #6b7280; text-transform: uppercase; }
+  .m-dia strong { font-size: 17px; }
+  .m-dia.ativo { background: var(--mPr); border-color: var(--mPr); color: #fff; }
+  .m-dia.ativo small { color: #fff; }
+  .m-dia.fechado { opacity: .45; }
+  .m-data-custom { display: flex; gap: 8px; margin-bottom: 16px; }
+  .m-section { margin-bottom: 16px; }
+  .m-sec-head { font-weight: 800; font-size: 15px; }
+  .m-lista-meus, .m-campos-pers { display: flex; flex-direction: column; gap: 8px; }
+  .m-meu { padding: 12px; display: flex; flex-direction: column; gap: 5px; }
+  .m-meu-head { display: flex; justify-content: space-between; align-items: center; font-size: 14px; }
+  .m-status { font-size: 10px; font-weight: 800; padding: 3px 8px; border-radius: 999px; background: #fef3c7; color: #92400e; }
+  .m-status.cancelado { background: #f3f4f6; color: #6b7280; }
+  .m-cancelar { align-self: flex-end; border: 0; background: transparent; color: #b91c1c; font-size: 12px; font-weight: 700; cursor: pointer; }
+  .m-form { padding: 15px; display: flex; flex-direction: column; gap: 12px; }
+  .m-horarios { display: flex; flex-wrap: wrap; gap: 7px; }
+  .m-hora { padding: 9px 12px; border-radius: 10px; border: 1px solid #d1d5db; background: #fff; font-size: 13px; font-weight: 700; cursor: pointer; }
+  .m-hora.ativo { background: var(--mPr); border-color: var(--mPr); color: #fff; }
+  .m-hora input { display: none; }
+  .m-vazio { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 40px 18px; text-align: center; }
+</style>
+
+<script define:vars={{ profPorServico }}>
+  (function () {
+    const sel = document.getElementById('servicoSel');
+    const profSel = document.getElementById('profSel');
+    const wrapProf = document.getElementById('wrapProf');
+    function atualizar() {
+      const lista = profPorServico[sel?.value] || [];
+      if (profSel) {
+        profSel.innerHTML = '<option value="">Qualquer profissional disponível</option>' +
+          lista.map((p) => '<option value="' + p.id + '">' + p.nome + '</option>').join('');
+      }
+      if (wrapProf) wrapProf.style.display = lista.length > 0 ? '' : 'none';
+    }
+    sel?.addEventListener('change', atualizar);
+    atualizar();
+    document.querySelectorAll('.m-hora').forEach((el) => {
+      el.querySelector('input')?.addEventListener('change', () => {
+        document.querySelectorAll('.m-hora').forEach((x) => x.classList.remove('ativo'));
+        el.classList.add('ativo');
+      });
+    });
+  })();
+</script>

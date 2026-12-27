@@ -1,0 +1,188 @@
+---
+import MobileLojaLayout from '../../../layouts/MobileLojaLayout.astro';
+import { db } from '../../../lib/auth';
+import { iconeCategoriaLoja } from '../../../lib/empresa-service';
+import { contextoMobile, redirectLoginMobile } from '../../../lib/loja-mobile';
+import { formatMoney } from '../../../lib/validate';
+
+const empCodigo = String(Astro.params.empresa ?? '').toLowerCase();
+const ctx = await contextoMobile(empCodigo, Astro.cookies);
+if (!ctx.empresa) return new Response('Loja não encontrada.', { status: 404 });
+const { empresa, cliente, tokenInvalido, qtdCarrinho } = ctx;
+if (!cliente) return redirectLoginMobile(empCodigo, tokenInvalido);
+
+const base = `/m/${empCodigo}`;
+const qInicial = (Astro.url.searchParams.get('q') ?? '').trim().slice(0, 80);
+
+const { results: categorias } = await db()
+  .prepare(
+    `SELECT COALESCE(NULLIF(TRIM(p.categoria), ''), 'Geral') AS categoria,
+            COUNT(*) AS qtd,
+            MAX(c.icone) AS icone,
+            COALESCE(MIN(c.ordem), 999) AS ordem_cat
+       FROM produtos p
+       LEFT JOIN categorias c
+         ON c.empresa_id = p.empresa_id
+        AND c.ativa = 1
+        AND LOWER(TRIM(c.nome)) = LOWER(COALESCE(NULLIF(TRIM(p.categoria), ''), 'Geral'))
+      WHERE p.empresa_id = ? AND p.ativo = 1 AND p.estoque_atual >= 1
+      GROUP BY COALESCE(NULLIF(TRIM(p.categoria), ''), 'Geral')
+      ORDER BY ordem_cat ASC, categoria COLLATE NOCASE`,
+  )
+  .bind(empresa.id)
+  .all<{ categoria: string; qtd: number; icone: string | null }>();
+
+const { results: produtos } = await db()
+  .prepare(
+    `SELECT p.id, p.nome, p.marca, p.unidade, p.foto,
+            COALESCE(o.preco_oferta, p.preco_venda) AS preco
+       FROM produtos p
+       LEFT JOIN loja_ofertas o
+         ON o.produto_id = p.id
+        AND o.empresa_id = p.empresa_id
+        AND o.ativa = 1
+        AND (o.inicio_em IS NULL OR o.inicio_em = '' OR o.inicio_em <= datetime('now'))
+        AND (o.fim_em IS NULL OR o.fim_em = '' OR o.fim_em >= datetime('now'))
+      WHERE p.empresa_id = ? AND p.ativo = 1 AND p.estoque_atual >= 1
+      ORDER BY p.nome COLLATE NOCASE`,
+  )
+  .bind(empresa.id)
+  .all<{ id: number; nome: string; marca: string | null; unidade: string; foto: string | null; preco: number }>();
+---
+<MobileLojaLayout title="Buscar" empresa={empresa} cliente={cliente} qtdCarrinho={qtdCarrinho} abaAtiva="busca">
+  <div class="m-busca-topo">
+    <form method="get" action={`${base}/busca`} class="m-form-busca">
+      <input type="search" name="q" id="buscaInput" value={qInicial} placeholder="O que você procura?" autocomplete="off" />
+      <button type="submit" class="m-btn">Buscar</button>
+    </form>
+  </div>
+
+  {categorias.length > 0 && (
+    <section class="m-bloco">
+      <div class="m-titulo">Categorias</div>
+      <div class="m-cats">
+        {categorias.map((c) => (
+          <a href={`${base}?cat=${encodeURIComponent(c.categoria)}`} class="m-cat">
+            <span>{iconeCategoriaLoja(c.categoria, c.icone)}</span>
+            <strong>{c.categoria}</strong>
+            <small class="m-muted">{c.qtd} itens</small>
+          </a>
+        ))}
+      </div>
+    </section>
+  )}
+
+  <section class="m-bloco">
+    <div class="m-titulo">
+      <span>Sugestões</span>
+      <span class="m-muted" id="contagem">{produtos.length} produtos</span>
+    </div>
+    <div id="listaSugestoes" class="m-lista">
+      {produtos.map((p) => (
+        <a href={`${base}?q=${encodeURIComponent(p.nome.slice(0, 40))}`} class="m-item" data-nome={`${p.nome} ${p.marca ?? ''}`.toLowerCase()}>
+          {p.foto ? <img src={p.foto} alt="" loading="lazy" /> : <span class="m-emoji">📦</span>}
+          <div class="m-item-txt">
+            <strong>{p.nome}</strong>
+            <small class="m-muted">{p.unidade}</small>
+          </div>
+          <b>{formatMoney(p.preco)}</b>
+        </a>
+      ))}
+    </div>
+  </section>
+</MobileLojaLayout>
+
+<style>
+  .m-busca-topo { margin-bottom: 14px; }
+  .m-form-busca { display: flex; gap: 8px; }
+  .m-form-busca input {
+    flex: 1;
+    min-width: 0;
+    height: 46px;
+    border: 1px solid #d1d5db;
+    border-radius: 12px;
+    padding: 0 14px;
+    background: #fff;
+    font: inherit;
+    font-size: 15px;
+    outline: none;
+  }
+  .m-bloco { margin-bottom: 18px; }
+  .m-titulo {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    font-weight: 800;
+    font-size: 15px;
+    margin-bottom: 10px;
+  }
+  .m-cats {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .m-cat {
+    background: #fff;
+    border-radius: 14px;
+    padding: 12px;
+    text-decoration: none;
+    color: var(--mTx);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    border: 1px solid rgba(0, 0, 0, .04);
+  }
+  .m-cat span { font-size: 22px; }
+  .m-cat strong { font-size: 13px; }
+  .m-cat small { font-size: 11px; }
+  .m-lista { display: flex; flex-direction: column; gap: 8px; }
+  .m-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px;
+    background: #fff;
+    border-radius: 12px;
+    text-decoration: none;
+    color: var(--mTx);
+    border: 1px solid rgba(0, 0, 0, .04);
+  }
+  .m-item img, .m-emoji {
+    width: 48px;
+    height: 48px;
+    border-radius: 9px;
+    object-fit: cover;
+    flex: none;
+    background: #f3f4f6;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 22px;
+  }
+  .m-item-txt { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .m-item-txt strong {
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .m-item b { font-size: 13px; white-space: nowrap; }
+</style>
+
+<script define:vars={{ qInicial }}>
+  const input = document.getElementById('buscaInput');
+  const itens = Array.from(document.querySelectorAll('.m-item'));
+  const contagem = document.getElementById('contagem');
+  function filtrar(valor) {
+    const termo = String(valor || '').trim().toLowerCase();
+    let visiveis = 0;
+    for (const el of itens) {
+      const ok = !termo || String(el.getAttribute('data-nome') || '').includes(termo);
+      el.style.display = ok ? '' : 'none';
+      if (ok) visiveis++;
+    }
+    if (contagem) contagem.textContent = visiveis + (visiveis === 1 ? ' produto' : ' produtos');
+  }
+  input?.addEventListener('input', (e) => filtrar(e.target.value));
+  if (qInicial) filtrar(qInicial);
+</script>

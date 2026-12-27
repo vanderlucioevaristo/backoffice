@@ -1,0 +1,150 @@
+---
+import MobileLojaLayout from '../../../layouts/MobileLojaLayout.astro';
+import {
+  CLIENT_SESSION_COOKIE,
+  createClientSession,
+  db,
+  DUMMY_HASH,
+  getLojaEmpresa,
+  getSessionClient,
+  verifyPassword,
+} from '../../../lib/auth';
+import { limparTentativasLogin, registrarFalhaTentativa, verificarRateLimitTentativas } from '../../../lib/empresa-service';
+import { cleanDoc } from '../../../lib/validate';
+
+const empCodigo = String(Astro.params.empresa ?? '').toLowerCase();
+const empresa = await getLojaEmpresa(empCodigo);
+if (!empresa) return new Response('Loja não encontrada.', { status: 404 });
+
+const token = Astro.cookies.get(CLIENT_SESSION_COOKIE)?.value;
+if (token && (await getSessionClient(token, empCodigo))) {
+  return new Response(null, { status: 302, headers: { Location: `/m/${empCodigo}` } });
+}
+
+let erro = Astro.url.searchParams.get('expirado') === '1'
+  ? `Sua conexão foi encerrada após ${empresa.tempo_sessao_minutos || 10} minuto(s) sem atividade.`
+  : '';
+let ident = '';
+
+if (Astro.request.method === 'POST') {
+  const f = await Astro.request.formData();
+  ident = String(f.get('ident') ?? '').trim();
+  const senha = String(f.get('senha') ?? '');
+  const digits = cleanDoc(ident);
+  const ip =
+    Astro.request.headers.get('cf-connecting-ip') ||
+    Astro.request.headers.get('x-forwarded-for') ||
+    'local';
+  const rateKey = `loja:${empCodigo}:${ident.toLowerCase()}:${ip}`;
+  const rl = await verificarRateLimitTentativas(db(), rateKey);
+
+  if (!rl.permitido) {
+    erro = `Muitas tentativas de login malsucedidas. Aguarde ${rl.minutosRestantes} minuto(s) para tentar novamente.`;
+  } else {
+    const parceiro = await db()
+      .prepare(
+        `SELECT id, senha_hash, eh_cliente, ativo
+           FROM parceiros
+          WHERE empresa_id = ?
+            AND ((documento IS NOT NULL AND documento <> '' AND documento = ?)
+              OR (email IS NOT NULL AND email <> '' AND lower(email) = ?))
+          LIMIT 1`,
+      )
+      .bind(empresa.id, digits || '__none__', ident.toLowerCase())
+      .first<{ id: number; senha_hash: string | null; eh_cliente: number; ativo: number }>();
+
+    if (parceiro && !parceiro.senha_hash) {
+      erro = 'Você já possui ficha em nossa loja, mas ainda não definiu uma senha. Clique em "Criar minha conta" informando seu CPF/CNPJ para ativar o acesso.';
+    } else {
+      const ok = parceiro?.senha_hash
+        ? await verifyPassword(senha, parceiro.senha_hash)
+        : await verifyPassword(senha, DUMMY_HASH);
+      if (parceiro && parceiro.ativo === 1 && parceiro.eh_cliente === 1 && parceiro.senha_hash && ok) {
+        await limparTentativasLogin(db(), rateKey);
+        const s = await createClientSession(parceiro.id, empresa.id);
+        await db().prepare('DELETE FROM sessoes_clientes WHERE expira_em < ?').bind(new Date().toISOString()).run();
+        Astro.cookies.set(CLIENT_SESSION_COOKIE, s.token, {
+          httpOnly: true,
+          secure: import.meta.env.PROD,
+          sameSite: 'lax',
+          path: '/',
+          maxAge: s.maxAge,
+        });
+        return new Response(null, { status: 303, headers: { Location: `/m/${empCodigo}` } });
+      }
+      await registrarFalhaTentativa(db(), rateKey);
+      erro = 'CPF/CNPJ, e-mail ou senha inválidos.';
+    }
+  }
+}
+---
+<MobileLojaLayout title="Entrar" empresa={empresa} bare>
+  <div class="m-login">
+    <div class="m-hero">
+      <div class="m-hero-ico">🛍️</div>
+      <h1>Olá! Bem-vindo(a)</h1>
+      <p>Entre para ver ofertas, favoritar produtos e acompanhar seus pedidos em {empresa.nome}.</p>
+    </div>
+
+    <form method="post" class="m-card m-form">
+      {erro && <div class="m-alert m-alert-err">{erro}</div>}
+      <label class="m-field">
+        CPF, CNPJ ou e-mail
+        <input id="ident" class="m-input" name="ident" value={ident} required autocomplete="username" placeholder="000.000.000-00 ou seu e-mail" />
+      </label>
+      <label class="m-field">
+        Senha
+        <input class="m-input" name="senha" type="password" required autocomplete="current-password" placeholder="Sua senha" />
+      </label>
+      <button class="m-btn" style="width:100%;margin-top:4px" type="submit">Entrar</button>
+      <a href={`/m/${empCodigo}/recuperar-senha`} class="m-link">Esqueci minha senha</a>
+    </form>
+
+    <div class="m-card m-cadastro-cta">
+      <strong>Ainda não tem conta?</strong>
+      <span class="m-muted">Cadastre-se em poucos passos para comprar mais rápido.</span>
+      <a href={`/m/${empCodigo}/cadastro`} class="m-btn m-btn-outline">Criar minha conta</a>
+    </div>
+
+    <a href={`/loja/${empCodigo}`} class="m-desktop-link">Acessar versão desktop →</a>
+  </div>
+</MobileLojaLayout>
+
+<style>
+  .m-hero { text-align: center; padding: 14px 8px 22px; }
+  .m-hero-ico {
+    width: 64px;
+    height: 64px;
+    border-radius: 20px;
+    background: var(--mPr);
+    color: #fff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 30px;
+    margin-bottom: 10px;
+  }
+  .m-hero h1 { margin: 0 0 6px; font-size: 22px; letter-spacing: -.4px; }
+  .m-hero p { margin: 0; color: #4b5563; font-size: 13px; }
+  .m-form, .m-cadastro-cta { padding: 18px; display: flex; flex-direction: column; gap: 14px; margin-bottom: 12px; }
+  .m-link { text-align: center; color: var(--mPr); font-size: 13px; font-weight: 700; text-decoration: none; }
+  .m-cadastro-cta { text-align: center; align-items: center; gap: 8px; }
+  .m-cadastro-cta .m-btn { width: 100%; margin-top: 4px; }
+  .m-desktop-link {
+    display: block;
+    text-align: center;
+    font-size: 12px;
+    color: #6b7280;
+    text-decoration: none;
+    padding: 10px;
+  }
+</style>
+
+<script is:inline>
+  (function () {
+    const inp = document.getElementById('ident');
+    if (inp && window.DocMask) {
+      window.DocMask.bind(inp, { allowEmail: true });
+    }
+  })();
+</script>

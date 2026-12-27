@@ -1,0 +1,205 @@
+---
+import MobileLojaLayout from '../../../layouts/MobileLojaLayout.astro';
+import { db } from '../../../lib/auth';
+import { atualizarClienteLoja, lerDadosClienteLoja } from '../../../lib/loja-clientes';
+import { contextoMobile, redirectLoginMobile } from '../../../lib/loja-mobile';
+import { formatDoc, UFS } from '../../../lib/validate';
+
+const empCodigo = String(Astro.params.empresa ?? '').toLowerCase();
+const ctx = await contextoMobile(empCodigo, Astro.cookies);
+if (!ctx.empresa) return new Response('Loja não encontrada.', { status: 404 });
+const { empresa, cliente, tokenInvalido, qtdCarrinho } = ctx;
+if (!cliente) return redirectLoginMobile(empCodigo, tokenInvalido);
+
+const base = `/m/${empCodigo}`;
+let p = await db()
+  .prepare('SELECT * FROM parceiros WHERE id = ? AND empresa_id = ?')
+  .bind(cliente.id, empresa.id)
+  .first<Record<string, any>>();
+if (!p) return redirectLoginMobile(empCodigo, true);
+if (!p.cnpj_novo_formato && p.documento && /[A-Z]/i.test(p.documento)) p.cnpj_novo_formato = 1;
+
+let erro = '';
+let ok = false;
+
+if (Astro.request.method === 'POST') {
+  const f = await Astro.request.formData();
+  const res = await atualizarClienteLoja(db(), empresa, cliente.id, f);
+  if (res.erro) {
+    erro = res.erro;
+    p = { ...p, ...lerDadosClienteLoja(f).p };
+  } else {
+    ok = true;
+    const atualizado = await db()
+      .prepare('SELECT * FROM parceiros WHERE id = ? AND empresa_id = ?')
+      .bind(cliente.id, empresa.id)
+      .first<Record<string, any>>();
+    if (atualizado) p = atualizado;
+  }
+}
+
+const v = (k: string) => p[k] ?? '';
+const pj = p.tipo_pessoa === 'J';
+const docExibido = v('documento') ? formatDoc(String(v('documento')), pj ? 'cnpj' : 'cpf') : '';
+---
+<MobileLojaLayout title="Meu perfil" empresa={empresa} cliente={cliente} qtdCarrinho={qtdCarrinho} abaAtiva="perfil">
+  <div class="m-perfil-head">
+    <div class="m-avatar">{String(cliente.nome || 'C').trim()[0]?.toUpperCase()}</div>
+    <div>
+      <strong>{cliente.nome}</strong>
+      <div class="m-muted" style="font-size:12px">{cliente.email || 'Sem e-mail cadastrado'}</div>
+    </div>
+  </div>
+
+  {(erro || ok) && <div class:list={['m-alert', erro ? 'm-alert-err' : 'm-alert-ok']}>{erro || '✅ Seus dados foram atualizados com sucesso!'}</div>}
+
+  <div class="m-atalhos">
+    <a href={`${base}/meus-pedidos`} class="m-card m-at">📦<span>Meus pedidos</span></a>
+    <a href={`${base}/agenda`} class="m-card m-at">📅<span>Minha agenda</span></a>
+  </div>
+
+  <form method="post" id="form-perfil" class="m-card m-form">
+    <h2>Meus dados</h2>
+
+    <div class="m-seg" role="group" aria-label="Tipo de pessoa">
+      <label class:list={['m-seg-op', { ativo: !pj }]}>
+        <input type="radio" name="tipo_pessoa" value="F" checked={!pj} /> Pessoa física
+      </label>
+      <label class:list={['m-seg-op', { ativo: pj }]}>
+        <input type="radio" name="tipo_pessoa" value="J" checked={pj} /> Empresa
+      </label>
+    </div>
+
+    <label class="m-field">
+      <span id="lbl-doc">CPF</span>
+      <input id="inp-doc" class="m-input" name="documento" value={docExibido} inputmode="numeric" maxlength="18" required />
+      <small id="fb-doc" class="m-muted" style="display:none;color:#b91c1c"></small>
+    </label>
+
+    <label class="m-field">
+      <span id="lbl-nome">Nome completo</span>
+      <input class="m-input" name="nome" value={v('nome')} required />
+    </label>
+
+    <label class="m-field">
+      E-mail
+      <input class="m-input" name="email" type="email" value={v('email')} required />
+    </label>
+
+    <label class="m-field">
+      Celular / WhatsApp
+      <input id="inp-celular" class="m-input" name="celular" value={v('celular')} inputmode="tel" />
+    </label>
+
+    <div class="m-divider">Endereço</div>
+
+    <label class="m-field">
+      CEP
+      <input id="inp-cep" class="m-input" name="cep" value={v('cep')} inputmode="numeric" maxlength="9" />
+      <small id="cep-status" class="m-muted"></small>
+    </label>
+    <label class="m-field">Logradouro<input class="m-input" name="logradouro" value={v('logradouro')} /></label>
+    <div class="m-row-2">
+      <label class="m-field">Número<input class="m-input" name="numero" value={v('numero')} /></label>
+      <label class="m-field">Complemento<input class="m-input" name="complemento" value={v('complemento')} /></label>
+    </div>
+    <label class="m-field">Bairro<input class="m-input" name="bairro" value={v('bairro')} /></label>
+    <div class="m-row-2">
+      <label class="m-field">Cidade<input class="m-input" name="cidade" value={v('cidade')} /></label>
+      <label class="m-field">UF
+        <select class="m-select" name="uf">
+          <option value="">—</option>
+          {UFS.map((uf) => <option value={uf} selected={v('uf') === uf}>{uf}</option>)}
+        </select>
+      </label>
+    </div>
+
+    <div class="m-divider">Alterar senha (opcional)</div>
+    <label class="m-field">Nova senha<input class="m-input" name="nova_senha" type="password" minlength="6" autocomplete="new-password" /></label>
+    <label class="m-field">Confirmar nova senha<input class="m-input" name="confirmar_senha" type="password" autocomplete="new-password" /></label>
+
+    <button class="m-btn" style="width:100%" type="submit">Salvar alterações</button>
+  </form>
+
+  <a href={`${base}/sair`} class="m-btn m-btn-ghost m-sair">Sair da conta</a>
+  <a href={`/loja/${empCodigo}/meu-cadastro`} class="m-desktop-link">Acessar versão desktop →</a>
+</MobileLojaLayout>
+
+<style>
+  .m-perfil-head { display: flex; align-items: center; gap: 12px; padding: 6px 2px 14px; }
+  .m-avatar { width: 52px; height: 52px; border-radius: 50%; background: var(--mPr); color: #fff; font-size: 22px; font-weight: 900; display: flex; align-items: center; justify-content: center; flex: none; }
+  .m-atalhos { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 14px; }
+  .m-at { padding: 14px; display: flex; flex-direction: column; gap: 6px; text-decoration: none; color: var(--mTx); font-size: 13px; font-weight: 700; }
+  .m-at::first-letter { font-size: 22px; }
+  .m-form { padding: 16px; display: flex; flex-direction: column; gap: 12px; margin-bottom: 12px; }
+  .m-form h2 { margin: 0; font-size: 17px; }
+  .m-seg { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; background: #f3f4f6; padding: 4px; border-radius: 12px; }
+  .m-seg-op { text-align: center; padding: 10px 6px; border-radius: 9px; font-size: 13px; font-weight: 700; color: #6b7280; cursor: pointer; }
+  .m-seg-op.ativo { background: #fff; color: var(--mPr); }
+  .m-seg-op input { display: none; }
+  .m-row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .m-divider { font-weight: 800; font-size: 13px; color: #374151; margin-top: 6px; padding-top: 12px; border-top: 1px solid #e5e7eb; }
+  .m-sair { width: 100%; color: #b91c1c; }
+  .m-desktop-link { display: block; text-align: center; font-size: 12px; color: #6b7280; text-decoration: none; padding: 12px; }
+</style>
+
+<script define:vars={{ codigo: empCodigo }}>
+  (function () {
+    const form = document.getElementById('form-perfil');
+    const inpDoc = document.getElementById('inp-doc');
+    const fbDoc = document.getElementById('fb-doc');
+    const inpCep = document.getElementById('inp-cep');
+    const cepStatus = document.getElementById('cep-status');
+    const inpCelular = document.getElementById('inp-celular');
+
+    function maskPhone(raw) {
+      const d = String(raw || '').replace(/\D/g, '').slice(0, 11);
+      if (!d) return '';
+      if (d.length <= 2) return '(' + d;
+      if (d.length <= 6) return '(' + d.slice(0, 2) + ') ' + d.slice(2);
+      if (d.length <= 10) return '(' + d.slice(0, 2) + ') ' + d.slice(2, 6) + '-' + d.slice(6);
+      return '(' + d.slice(0, 2) + ') ' + d.slice(2, 7) + '-' + d.slice(7, 11);
+    }
+
+    function setTipo() {
+      const j = form.querySelector('input[name="tipo_pessoa"]:checked')?.value === 'J';
+      document.getElementById('lbl-doc').textContent = j ? 'CNPJ' : 'CPF';
+      document.getElementById('lbl-nome').textContent = j ? 'Razão social' : 'Nome completo';
+      if (inpDoc && window.DocMask) {
+        window.DocMask.bind(inpDoc, { mode: j ? 'cnpj' : 'cpf', feedbackEl: fbDoc });
+      }
+    }
+
+    form?.querySelectorAll('input[name="tipo_pessoa"]').forEach((r) => r.addEventListener('change', setTipo));
+    setTipo();
+    if (inpCelular) inpCelular.value = maskPhone(inpCelular.value);
+    inpCelular?.addEventListener('input', () => { inpCelular.value = maskPhone(inpCelular.value); });
+
+    let ultimoCep = '';
+    async function buscarCep() {
+      const cep = (inpCep.value || '').replace(/\D/g, '');
+      if (cep.length !== 8 || cep === ultimoCep) return;
+      ultimoCep = cep;
+      if (cepStatus) cepStatus.textContent = 'Consultando Correios...';
+      try {
+        const r = await fetch('/api/consulta-cep?cep=' + cep);
+        const data = await r.json();
+        if (r.ok && data.endereco) {
+          const e = data.endereco;
+          for (const k of ['logradouro', 'bairro', 'cidade', 'uf']) {
+            if (e[k] && form.querySelector('[name="' + k + '"]')) form.querySelector('[name="' + k + '"]').value = e[k];
+          }
+          if (cepStatus) cepStatus.textContent = '✓ Endereço preenchido';
+        } else if (cepStatus) cepStatus.textContent = data.erro || '';
+      } catch {
+        if (cepStatus) cepStatus.textContent = '';
+      }
+    }
+    inpCep?.addEventListener('input', () => {
+      const d = (inpCep.value || '').replace(/\D/g, '').slice(0, 8);
+      inpCep.value = d.length > 5 ? d.slice(0, 5) + '-' + d.slice(5) : d;
+      if (d.length === 8) buscarCep();
+    });
+    inpCep?.addEventListener('blur', buscarCep);
+  })();
+</script>

@@ -4,21 +4,11 @@ import {
   db,
   getLojaEmpresa,
   getSessionClient,
-  hashPassword,
   CLIENT_SESSION_COOKIE,
   IDLE_TIMEOUT_SEC,
 } from '../../../lib/auth';
-import {
-  str,
-  onlyDigits,
-  cleanDoc,
-  validCPF,
-  validCNPJ,
-  validEmail,
-  formatDoc,
-  formatPhoneBr,
-  UFS,
-} from '../../../lib/validate';
+import { atualizarClienteLoja, lerDadosClienteLoja } from '../../../lib/loja-clientes';
+import { formatDoc, formatPhoneBr } from '../../../lib/validate';
 
 const empCodigo = String(Astro.params.empresa ?? '').toLowerCase();
 const empresa = await getLojaEmpresa(empCodigo);
@@ -56,125 +46,13 @@ let ok = false;
 
 if (Astro.request.method === 'POST') {
   const f = await Astro.request.formData();
-  const tipo = f.get('tipo_pessoa') === 'J' ? 'J' : 'F';
-  const cnpjNovoFormato = tipo === 'J' && f.get('cnpj_novo_formato') ? 1 : 0;
-  const rawDoc = str(f, 'documento', 30);
-  const docLimpo = tipo === 'J' && cnpjNovoFormato ? cleanDoc(rawDoc).slice(0, 14) : onlyDigits(rawDoc).slice(0, tipo === 'J' ? 14 : 11);
-  const celularDigits = onlyDigits(str(f, 'celular', 30)).slice(0, 11);
-  const telefoneDigits = onlyDigits(str(f, 'telefone', 30)).slice(0, 11);
-  const novaSenha = String(f.get('nova_senha') ?? '');
-  const confirmarSenha = String(f.get('confirmar_senha') ?? '');
-
-  p = {
-    ...p,
-    tipo_pessoa: tipo,
-    cnpj_novo_formato: cnpjNovoFormato,
-    nome: str(f, 'nome'),
-    nome_fantasia: str(f, 'nome_fantasia'),
-    documento: docLimpo,
-    rg_ie: str(f, 'rg_ie', 30),
-    inscricao_municipal: tipo === 'J' ? str(f, 'inscricao_municipal', 30) : '',
-    email: str(f, 'email').toLowerCase(),
-    telefone: formatPhoneBr(telefoneDigits),
-    celular: formatPhoneBr(celularDigits),
-    cep: onlyDigits(str(f, 'cep', 12)),
-    logradouro: str(f, 'logradouro'),
-    numero: str(f, 'numero', 20),
-    complemento: str(f, 'complemento', 100),
-    bairro: str(f, 'bairro', 100),
-    cidade: str(f, 'cidade', 100),
-    uf: str(f, 'uf', 2).toUpperCase(),
-  };
-
-  if (!p.nome) erro = tipo === 'F' ? 'Informe seu nome completo.' : 'Informe a razão social.';
-  else if (!p.documento) erro = tipo === 'F' ? 'Informe o CPF.' : 'Informe o CNPJ.';
-  else if (tipo === 'F' && !validCPF(p.documento)) erro = 'CPF inválido.';
-  else if (tipo === 'J' && !validCNPJ(p.documento, !!cnpjNovoFormato)) erro = 'CNPJ inválido.';
-  else if (!p.email || !validEmail(p.email)) erro = 'Informe um e-mail válido.';
-  else if (celularDigits && celularDigits.length < 10) erro = 'Informe um Celular / WhatsApp válido com DDD (10 ou 11 dígitos).';
-  else if (p.uf && !UFS.includes(p.uf)) erro = 'UF inválida.';
-  else if (novaSenha && novaSenha.length < 6) erro = 'A nova senha deve ter pelo menos 6 caracteres.';
-  else if (novaSenha && novaSenha !== confirmarSenha) erro = 'A confirmação da nova senha não confere.';
-
-  if (!erro) {
-    const dup = await db()
-      .prepare('SELECT id FROM parceiros WHERE empresa_id = ? AND documento = ? AND id <> ?')
-      .bind(empresa.id, p.documento, cliente.id)
-      .first<{ id: number }>();
-
-    if (dup) {
-      erro = 'Já existe outro cadastro nesta loja utilizando este CPF/CNPJ.';
-    } else {
-      if (novaSenha) {
-        const novoHash = await hashPassword(novaSenha);
-        await db()
-          .prepare(
-            `UPDATE parceiros
-                SET tipo_pessoa = ?, cnpj_novo_formato = ?, nome = ?, nome_fantasia = ?,
-                    documento = ?, rg_ie = ?, inscricao_municipal = ?, email = ?, telefone = ?, celular = ?,
-                    cep = ?, logradouro = ?, numero = ?, complemento = ?, bairro = ?, cidade = ?, uf = ?,
-                    senha_hash = ?, atualizado_em = datetime('now')
-              WHERE id = ? AND empresa_id = ?`,
-          )
-          .bind(
-            p.tipo_pessoa,
-            p.cnpj_novo_formato,
-            p.nome,
-            p.nome_fantasia || null,
-            p.documento,
-            p.rg_ie || null,
-            p.inscricao_municipal || null,
-            p.email,
-            p.telefone || null,
-            p.celular || null,
-            p.cep || null,
-            p.logradouro || null,
-            p.numero || null,
-            p.complemento || null,
-            p.bairro || null,
-            p.cidade || null,
-            p.uf || null,
-            novoHash,
-            cliente.id,
-            empresa.id,
-          )
-          .run();
-      } else {
-        await db()
-          .prepare(
-            `UPDATE parceiros
-                SET tipo_pessoa = ?, cnpj_novo_formato = ?, nome = ?, nome_fantasia = ?,
-                    documento = ?, rg_ie = ?, inscricao_municipal = ?, email = ?, telefone = ?, celular = ?,
-                    cep = ?, logradouro = ?, numero = ?, complemento = ?, bairro = ?, cidade = ?, uf = ?,
-                    atualizado_em = datetime('now')
-              WHERE id = ? AND empresa_id = ?`,
-          )
-          .bind(
-            p.tipo_pessoa,
-            p.cnpj_novo_formato,
-            p.nome,
-            p.nome_fantasia || null,
-            p.documento,
-            p.rg_ie || null,
-            p.inscricao_municipal || null,
-            p.email,
-            p.telefone || null,
-            p.celular || null,
-            p.cep || null,
-            p.logradouro || null,
-            p.numero || null,
-            p.complemento || null,
-            p.bairro || null,
-            p.cidade || null,
-            p.uf || null,
-            cliente.id,
-            empresa.id,
-          )
-          .run();
-      }
-      cliente.nome = p.nome;
-      ok = true;
-    }
+  const res = await atualizarClienteLoja(db(), empresa, cliente.id, f);
+  if (res.erro) {
+    erro = res.erro;
+    p = { ...p, ...lerDadosClienteLoja(f).p };
+  } else {
+    cliente.nome = lerDadosClienteLoja(f).p.nome;
+    ok = true;
   }
 }
 

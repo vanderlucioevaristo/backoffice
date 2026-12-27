@@ -1,0 +1,295 @@
+---
+import MobileLojaLayout from '../../../layouts/MobileLojaLayout.astro';
+import { db } from '../../../lib/auth';
+import { verificarPagamentoInfinitePay } from '../../../lib/empresa-service';
+import { cancelarPedidoLoja } from '../../../lib/loja-pedidos';
+import { contextoMobile, redirectLoginMobile } from '../../../lib/loja-mobile';
+import { formatMoney, formatQty } from '../../../lib/validate';
+
+const empCodigo = String(Astro.params.empresa ?? '').toLowerCase();
+const ctx = await contextoMobile(empCodigo, Astro.cookies);
+if (!ctx.empresa) return new Response('Loja não encontrada.', { status: 404 });
+const { empresa, cliente, tokenInvalido, qtdCarrinho } = ctx;
+if (!cliente) return redirectLoginMobile(empCodigo, tokenInvalido);
+
+const base = `/m/${empCodigo}`;
+const sp = Astro.url.searchParams;
+let msgOk = '';
+let msgErro = '';
+let msgInfinitePay = '';
+
+if (Astro.request.method === 'POST') {
+  const f = await Astro.request.formData();
+  if (String(f.get('_acao') ?? '') === 'cancelar_pedido') {
+    const res = await cancelarPedidoLoja(db(), empresa.id, cliente.id, Number(f.get('pedido_id')) || 0);
+    if (res.ok) {
+      return new Response(null, {
+        status: 303,
+        headers: { Location: `${base}/meus-pedidos?ok=cancelado&ped=${res.pedidoId}` },
+      });
+    }
+    msgErro = res.erro;
+  }
+}
+
+if (sp.get('ok') === 'cancelado') {
+  const pedNum = Number(sp.get('ped')) || 0;
+  msgOk = pedNum
+    ? `Pedido #${pedNum} cancelado e itens devolvidos ao estoque.`
+    : 'Pedido cancelado com sucesso.';
+}
+
+const infPedidoRaw = sp.get('infinitepay_pedido') || sp.get('order_nsu') || '';
+const infTxNsu = sp.get('transaction_nsu') || '';
+const infSlug = sp.get('slug') || sp.get('invoice_slug') || '';
+const infMatch = /(\d+)/.exec(infPedidoRaw);
+const infPedidoId = infMatch ? Number(infMatch[1]) : 0;
+
+if (infPedidoId > 0 && (infTxNsu || infSlug)) {
+  const check = await verificarPagamentoInfinitePay({
+    handle: empresa.infinitepay_handle,
+    apiKey: empresa.infinitepay_api_key,
+    orderNsu: `PED-${infPedidoId}`,
+    transactionNsu: infTxNsu,
+    slug: infSlug,
+  });
+  if (check.pago && check.confirmadoApi) {
+    await db()
+      .prepare(
+        `UPDATE loja_pedidos
+            SET pagamento_status = 'PAGO',
+                infinitepay_slug = COALESCE(?, infinitepay_slug),
+                infinitepay_transaction_nsu = COALESCE(?, infinitepay_transaction_nsu),
+                atualizado_em = datetime('now')
+          WHERE id = ? AND empresa_id = ? AND parceiro_id = ?`,
+      )
+      .bind(infSlug || null, infTxNsu || null, infPedidoId, empresa.id, cliente.id)
+      .run();
+    msgInfinitePay = `💚 Pagamento do Pedido #${infPedidoId} confirmado via InfinitePay!`;
+  }
+}
+
+type Pedido = {
+  id: number;
+  valor_total: number;
+  valor_frete: number;
+  frete_modalidade: string | null;
+  frete_prazo_dias: number | null;
+  destinatario_nome: string | null;
+  entrega_outro_endereco: number;
+  entrega_cep: string | null;
+  entrega_logradouro: string | null;
+  entrega_numero: string | null;
+  entrega_complemento: string | null;
+  entrega_bairro: string | null;
+  entrega_cidade: string | null;
+  entrega_uf: string | null;
+  forma_pagamento: string | null;
+  pagar_na_retirada: number;
+  pagamento_status: string;
+  nubank_pix_copia_cola: string | null;
+  nubank_link_pagamento: string | null;
+  infinitepay_link_pagamento: string | null;
+  status: string;
+  observacoes: string | null;
+  criado_em: string;
+};
+
+const { results: pedidos } = await db()
+  .prepare(
+    `SELECT id, valor_total, COALESCE(valor_frete, 0) AS valor_frete,
+            frete_modalidade, frete_prazo_dias, destinatario_nome,
+            COALESCE(entrega_outro_endereco, 0) AS entrega_outro_endereco,
+            entrega_cep, entrega_logradouro, entrega_numero, entrega_complemento,
+            entrega_bairro, entrega_cidade, entrega_uf,
+            forma_pagamento, COALESCE(pagar_na_retirada, 0) AS pagar_na_retirada,
+            COALESCE(pagamento_status, 'PENDENTE') AS pagamento_status,
+            nubank_pix_copia_cola, nubank_link_pagamento, infinitepay_link_pagamento,
+            status, observacoes, criado_em
+       FROM loja_pedidos
+      WHERE empresa_id = ? AND parceiro_id = ?
+      ORDER BY id DESC`,
+  )
+  .bind(empresa.id, cliente.id)
+  .all<Pedido>();
+
+const { results: todosItens } = await db()
+  .prepare(
+    `SELECT i.pedido_id, i.quantidade, i.preco_unitario, i.subtotal, p.nome, p.unidade, p.foto
+       FROM loja_pedidos_itens i
+       JOIN loja_pedidos lp ON lp.id = i.pedido_id AND lp.empresa_id = i.empresa_id
+       JOIN produtos p ON p.id = i.produto_id AND p.empresa_id = i.empresa_id
+      WHERE i.empresa_id = ? AND lp.parceiro_id = ?
+      ORDER BY i.id ASC`,
+  )
+  .bind(empresa.id, cliente.id)
+  .all<{ pedido_id: number; quantidade: number; preco_unitario: number; subtotal: number; nome: string; unidade: string; foto: string | null }>();
+
+const itensPorPedido = new Map<number, typeof todosItens>();
+for (const it of todosItens) {
+  const lista = itensPorPedido.get(it.pedido_id) ?? [];
+  lista.push(it);
+  itensPorPedido.set(it.pedido_id, lista);
+}
+
+const statusLabel: Record<string, string> = {
+  pendente: 'Aguardando confirmação',
+  confirmado: 'Confirmado',
+  separando: 'Separando',
+  enviado: 'A caminho',
+  entregue: 'Entregue',
+  cancelado: 'Cancelado',
+};
+---
+<MobileLojaLayout title="Meus pedidos" empresa={empresa} cliente={cliente} qtdCarrinho={qtdCarrinho} abaAtiva="pedidos">
+  <div class="m-topo">
+    <h1>Meus pedidos</h1>
+    <span class="m-muted">{pedidos.length} pedido(s)</span>
+  </div>
+
+  {(msgOk || msgErro || msgInfinitePay) && (
+    <div class:list={['m-alert', msgErro ? 'm-alert-err' : 'm-alert-ok']}>
+      {msgErro || msgInfinitePay || msgOk}
+    </div>
+  )}
+
+  {pedidos.length === 0 ? (
+    <div class="m-card m-vazio">
+      <div style="font-size:42px">📦</div>
+      <strong>Você ainda não fez pedidos</strong>
+      <span class="m-muted">Quando fizer seu primeiro pedido, ele aparecerá aqui.</span>
+      <a href={base} class="m-btn">Explorar produtos</a>
+    </div>
+  ) : (
+    <div class="m-pedidos">
+      {pedidos.map((ped) => {
+        const itens = itensPorPedido.get(ped.id) ?? [];
+        const status = ped.status.toLowerCase();
+        const podeCancelar = status !== 'cancelado' && status !== 'entregue' && ped.pagamento_status !== 'PAGO';
+        const endereco = ped.entrega_outro_endereco === 1
+          ? [
+              [ped.entrega_logradouro, ped.entrega_numero].filter(Boolean).join(', '),
+              ped.entrega_complemento,
+              ped.entrega_bairro,
+              [ped.entrega_cidade, ped.entrega_uf].filter(Boolean).join('/'),
+            ].filter(Boolean).join(' · ')
+          : '';
+        return (
+          <article class="m-card m-ped">
+            <div class="m-ped-head">
+              <div>
+                <strong>Pedido #{ped.id}</strong>
+                <div class="m-muted" style="font-size:12px">{ped.criado_em}</div>
+              </div>
+              <span class:list={['m-badge-status', status]}>{statusLabel[status] || ped.status}</span>
+            </div>
+
+            <div class="m-itens">
+              {itens.map((it) => (
+                <div class="m-ped-item">
+                  {it.foto ? <img src={it.foto} alt="" /> : <span>📦</span>}
+                  <div class="m-ped-item-txt">
+                    <strong>{it.nome}</strong>
+                    <small class="m-muted">{formatQty(it.quantidade)} {it.unidade} × {formatMoney(it.preco_unitario)}</small>
+                  </div>
+                  <b>{formatMoney(it.subtotal)}</b>
+                </div>
+              ))}
+            </div>
+
+            <div class="m-linha"><span>Frete ({ped.frete_modalidade || 'Retirada'})</span><b>{ped.valor_frete > 0 ? formatMoney(ped.valor_frete) : 'Grátis'}</b></div>
+            <div class="m-linha m-total"><span>Total</span><b>{formatMoney(ped.valor_total)}</b></div>
+            {ped.pagamento_status === 'PAGO' && <div class="m-pago">✓ Pagamento confirmado</div>}
+            {endereco && <div class="m-end">📍 {endereco}</div>}
+            {ped.observacoes && <div class="m-end">📝 {ped.observacoes}</div>}
+
+            {ped.pagamento_status !== 'PAGO' && status !== 'cancelado' && ped.nubank_pix_copia_cola && (
+              <div class="m-pag-bloco">
+                <textarea class="m-input" rows="2" readonly id={`pix-${ped.id}`}>{ped.nubank_pix_copia_cola}</textarea>
+                <button type="button" class="m-btn m-btn-outline" data-copiar={`pix-${ped.id}`}>Copiar Pix</button>
+              </div>
+            )}
+            {ped.pagamento_status !== 'PAGO' && status !== 'cancelado' && (ped.infinitepay_link_pagamento || ped.nubank_link_pagamento) && (
+              <div class="m-pag-links">
+                {ped.infinitepay_link_pagamento && (
+                  <a href={ped.infinitepay_link_pagamento} target="_blank" rel="noopener noreferrer" class="m-btn">Pagar InfinitePay ↗</a>
+                )}
+                {ped.nubank_link_pagamento && (
+                  <a href={ped.nubank_link_pagamento} target="_blank" rel="noopener noreferrer" class="m-btn m-btn-outline">Pagar Nubank ↗</a>
+                )}
+              </div>
+            )}
+
+            {podeCancelar && (
+              <form method="post" action={`${base}/meus-pedidos`} class="m-cancelar">
+                <input type="hidden" name="_acao" value="cancelar_pedido" />
+                <input type="hidden" name="pedido_id" value={ped.id} />
+                <button type="submit" class="m-btn-cancelar">Cancelar pedido</button>
+              </form>
+            )}
+          </article>
+        );
+      })}
+    </div>
+  )}
+</MobileLojaLayout>
+
+<style>
+  .m-topo { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 12px; }
+  .m-topo h1 { margin: 0; font-size: 21px; }
+  .m-topo .m-muted { font-size: 12px; }
+  .m-pedidos { display: flex; flex-direction: column; gap: 12px; }
+  .m-ped { padding: 14px; display: flex; flex-direction: column; gap: 8px; }
+  .m-ped-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+  .m-badge-status {
+    font-size: 11px;
+    font-weight: 800;
+    padding: 4px 9px;
+    border-radius: 999px;
+    background: #fef3c7;
+    color: #92400e;
+    white-space: nowrap;
+  }
+  .m-badge-status.entregue { background: #dcfce7; color: #166534; }
+  .m-badge-status.cancelado { background: #f3f4f6; color: #4b5563; }
+  .m-itens { display: flex; flex-direction: column; gap: 7px; padding: 8px 0; border-top: 1px solid #f3f4f6; border-bottom: 1px solid #f3f4f6; }
+  .m-ped-item { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+  .m-ped-item > img, .m-ped-item > span {
+    width: 38px;
+    height: 38px;
+    border-radius: 8px;
+    object-fit: cover;
+    background: #f3f4f6;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+  }
+  .m-ped-item-txt { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .m-ped-item-txt strong { font-size: 12px; }
+  .m-ped-item b { font-size: 12px; }
+  .m-linha { display: flex; justify-content: space-between; font-size: 13px; }
+  .m-total { font-size: 16px; font-weight: 900; }
+  .m-pago { font-size: 12px; font-weight: 700; color: #065f46; }
+  .m-end { font-size: 12px; color: #6b7280; }
+  .m-pag-bloco, .m-pag-links { display: flex; flex-direction: column; gap: 8px; }
+  .m-cancelar { text-align: right; }
+  .m-btn-cancelar { border: 0; background: transparent; color: #b91c1c; font-size: 12px; font-weight: 700; cursor: pointer; padding: 6px; }
+  .m-vazio { display: flex; flex-direction: column; align-items: center; gap: 10px; text-align: center; padding: 44px 18px; }
+</style>
+
+<script>
+  document.querySelectorAll('[data-copiar]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const ta = document.getElementById(btn.getAttribute('data-copiar') || '') as HTMLTextAreaElement | null;
+      if (!ta) return;
+      try {
+        await navigator.clipboard.writeText(ta.value);
+      } catch {
+        ta.select();
+        document.execCommand('copy');
+      }
+      btn.textContent = '✓ Copiado!';
+    });
+  });
+</script>

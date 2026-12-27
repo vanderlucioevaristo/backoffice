@@ -29,9 +29,10 @@ export const onRequest = defineMiddleware(async (ctx, next) => {
     });
   }
 
-  // As páginas da loja virtual (/loja/...), chat, webhooks e consultas públicas têm controle próprio de acesso
+  // As páginas da loja virtual (/loja/... e /m/...), chat, webhooks e consultas públicas têm controle próprio de acesso
   const isLojaPublic =
     path.startsWith('/loja/') ||
+    path.startsWith('/m/') ||
     path === '/api/loja-chat' ||
     path === '/api/loja-metricas' ||
     path === '/api/loja-favoritos' ||

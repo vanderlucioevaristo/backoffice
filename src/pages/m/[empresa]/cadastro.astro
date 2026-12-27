@@ -1,0 +1,228 @@
+---
+import MobileLojaLayout from '../../../layouts/MobileLojaLayout.astro';
+import {
+  CLIENT_SESSION_COOKIE,
+  createClientSession,
+  db,
+  getLojaEmpresa,
+  getSessionClient,
+} from '../../../lib/auth';
+import { cadastrarClienteLoja, lerDadosClienteLoja } from '../../../lib/loja-clientes';
+import { formatDoc, UFS } from '../../../lib/validate';
+
+const empCodigo = String(Astro.params.empresa ?? '').toLowerCase();
+const empresa = await getLojaEmpresa(empCodigo);
+if (!empresa) return new Response('Loja não encontrada.', { status: 404 });
+
+const token = Astro.cookies.get(CLIENT_SESSION_COOKIE)?.value;
+if (token && (await getSessionClient(token, empCodigo))) {
+  return new Response(null, { status: 302, headers: { Location: `/m/${empCodigo}/meu-cadastro` } });
+}
+
+let erro = '';
+let p: Record<string, any> = { tipo_pessoa: 'F', cnpj_novo_formato: 0 };
+
+if (Astro.request.method === 'POST') {
+  const f = await Astro.request.formData();
+  const res = await cadastrarClienteLoja(db(), empresa, f);
+  if (res.erro) {
+    erro = res.erro;
+    p = lerDadosClienteLoja(f).p;
+  } else {
+    const s = await createClientSession(res.parceiroId, empresa.id);
+    Astro.cookies.set(CLIENT_SESSION_COOKIE, s.token, {
+      httpOnly: true,
+      secure: import.meta.env.PROD,
+      sameSite: 'lax',
+      path: '/',
+      maxAge: s.maxAge,
+    });
+    return new Response(null, { status: 303, headers: { Location: `/m/${empCodigo}` } });
+  }
+}
+
+const v = (k: string) => p[k] ?? '';
+const docExibido = v('documento') ? formatDoc(String(v('documento')), v('tipo_pessoa') === 'J' ? 'cnpj' : 'cpf') : '';
+const pj = p.tipo_pessoa === 'J';
+---
+<MobileLojaLayout title="Criar conta" empresa={empresa} bare>
+  <div class="m-cad">
+    <a href={`/m/${empCodigo}/login`} class="m-voltar">← Voltar ao login</a>
+    <h1>Crie sua conta</h1>
+    <p class="m-muted">Cadastre-se para comprar em {empresa.nome} e acompanhar seus pedidos.</p>
+
+    <form method="post" id="form-cad" class="m-card m-form">
+      {erro && <div class="m-alert m-alert-err">{erro}</div>}
+
+      <div class="m-seg" role="group" aria-label="Tipo de pessoa">
+        <label class:list={['m-seg-op', { ativo: !pj }]}>
+          <input type="radio" name="tipo_pessoa" value="F" checked={!pj} /> Pessoa física
+        </label>
+        <label class:list={['m-seg-op', { ativo: pj }]}>
+          <input type="radio" name="tipo_pessoa" value="J" checked={pj} /> Empresa
+        </label>
+      </div>
+
+      <label class="m-field" id="wrap-doc">
+        <span id="lbl-doc">CPF *</span>
+        <input id="inp-doc" class="m-input" name="documento" value={docExibido} inputmode="numeric" maxlength="18" required placeholder="000.000.000-00" />
+        <small id="fb-doc" class="m-muted" style="display:none;color:#b91c1c"></small>
+      </label>
+
+      <label class="m-field">
+        <span id="lbl-nome">Nome completo *</span>
+        <input class="m-input" name="nome" value={v('nome')} required autocomplete="name" />
+      </label>
+
+      <label class="m-field">
+        E-mail *
+        <input class="m-input" name="email" type="email" value={v('email')} required autocomplete="email" />
+      </label>
+
+      <label class="m-field">
+        Celular / WhatsApp
+        <input id="inp-celular" class="m-input" name="celular" value={v('celular')} inputmode="tel" placeholder="(00) 00000-0000" />
+      </label>
+
+      <label class="m-field">
+        Senha *
+        <input class="m-input" name="senha" type="password" required minlength="6" autocomplete="new-password" placeholder="Mínimo de 6 caracteres" />
+      </label>
+
+      <div class="m-divider">Endereço para entrega</div>
+
+      <label class="m-field">
+        CEP
+        <input id="inp-cep" class="m-input" name="cep" value={v('cep')} inputmode="numeric" maxlength="9" placeholder="00000-000" />
+        <small id="cep-status" class="m-muted"></small>
+      </label>
+
+      <label class="m-field">
+        Logradouro
+        <input class="m-input" name="logradouro" value={v('logradouro')} />
+      </label>
+
+      <div class="m-row-2">
+        <label class="m-field">
+          Número
+          <input class="m-input" name="numero" value={v('numero')} />
+        </label>
+        <label class="m-field">
+          Complemento
+          <input class="m-input" name="complemento" value={v('complemento')} />
+        </label>
+      </div>
+
+      <label class="m-field">
+        Bairro
+        <input class="m-input" name="bairro" value={v('bairro')} />
+      </label>
+
+      <div class="m-row-2">
+        <label class="m-field">
+          Cidade
+          <input class="m-input" name="cidade" value={v('cidade')} />
+        </label>
+        <label class="m-field">
+          UF
+          <select class="m-select" name="uf">
+            <option value="">—</option>
+            {UFS.map((uf) => <option value={uf} selected={v('uf') === uf}>{uf}</option>)}
+          </select>
+        </label>
+      </div>
+
+      <button class="m-btn" style="width:100%" type="submit">Criar conta e entrar</button>
+    </form>
+  </div>
+</MobileLojaLayout>
+
+<style>
+  .m-cad { padding: 4px 2px 16px; }
+  .m-voltar { color: var(--mPr); font-size: 13px; font-weight: 700; text-decoration: none; }
+  .m-cad h1 { margin: 12px 0 4px; font-size: 22px; }
+  .m-cad > p { margin: 0 0 14px; font-size: 13px; }
+  .m-form { padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+  .m-seg { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; background: #f3f4f6; padding: 4px; border-radius: 12px; }
+  .m-seg-op {
+    text-align: center;
+    padding: 10px 6px;
+    border-radius: 9px;
+    font-size: 13px;
+    font-weight: 700;
+    color: #6b7280;
+    cursor: pointer;
+  }
+  .m-seg-op.ativo { background: #fff; color: var(--mPr); box-shadow: 0 1px 3px rgba(0, 0, 0, .08); }
+  .m-seg-op input { display: none; }
+  .m-row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .m-divider { font-weight: 800; font-size: 13px; color: #374151; margin-top: 6px; padding-top: 12px; border-top: 1px solid #e5e7eb; }
+</style>
+
+<script define:vars={{ codigo: empCodigo }}>
+  (function () {
+    const form = document.getElementById('form-cad');
+    const t = form?.querySelector('input[name="tipo_pessoa"]:checked');
+    const inpDoc = document.getElementById('inp-doc');
+    const fbDoc = document.getElementById('fb-doc');
+    const inpCep = document.getElementById('inp-cep');
+    const cepStatus = document.getElementById('cep-status');
+    const inpCelular = document.getElementById('inp-celular');
+    let docBinder = null;
+
+    function maskPhone(raw) {
+      const d = String(raw || '').replace(/\D/g, '').slice(0, 11);
+      if (!d) return '';
+      if (d.length <= 2) return '(' + d;
+      if (d.length <= 6) return '(' + d.slice(0, 2) + ') ' + d.slice(2);
+      if (d.length <= 10) return '(' + d.slice(0, 2) + ') ' + d.slice(2, 6) + '-' + d.slice(6);
+      return '(' + d.slice(0, 2) + ') ' + d.slice(2, 7) + '-' + d.slice(7, 11);
+    }
+
+    function setTipo() {
+      const j = form.querySelector('input[name="tipo_pessoa"]:checked')?.value === 'J';
+      document.getElementById('lbl-doc').textContent = j ? 'CNPJ *' : 'CPF *';
+      document.getElementById('lbl-nome').textContent = j ? 'Razão social *' : 'Nome completo *';
+      if (inpDoc && window.DocMask) {
+        docBinder = window.DocMask.bind(inpDoc, {
+          mode: j ? 'cnpj' : 'cpf',
+          feedbackEl: fbDoc,
+        });
+        docBinder.sync();
+      }
+    }
+
+    form?.querySelectorAll('input[name="tipo_pessoa"]').forEach((r) => r.addEventListener('change', setTipo));
+    setTipo();
+    inpCelular?.addEventListener('input', () => { inpCelular.value = maskPhone(inpCelular.value); });
+
+    let ultimoCep = '';
+    async function buscarCep() {
+      const cep = (inpCep.value || '').replace(/\D/g, '');
+      if (cep.length !== 8 || cep === ultimoCep) return;
+      ultimoCep = cep;
+      if (cepStatus) cepStatus.textContent = 'Consultando Correios...';
+      try {
+        const r = await fetch('/api/consulta-cep?cep=' + cep);
+        const data = await r.json();
+        if (r.ok && data.endereco) {
+          const e = data.endereco;
+          for (const k of ['logradouro', 'bairro', 'cidade', 'uf']) {
+            if (e[k] && form.querySelector('[name="' + k + '"]')) form.querySelector('[name="' + k + '"]').value = e[k];
+          }
+          if (cepStatus) cepStatus.textContent = '✓ Endereço preenchido';
+        } else if (cepStatus) {
+          cepStatus.textContent = data.erro || '';
+        }
+      } catch {
+        if (cepStatus) cepStatus.textContent = '';
+      }
+    }
+    inpCep?.addEventListener('input', () => {
+      const d = (inpCep.value || '').replace(/\D/g, '').slice(0, 8);
+      inpCep.value = d.length > 5 ? d.slice(0, 5) + '-' + d.slice(5) : d;
+      if (d.length === 8) buscarCep();
+    });
+    inpCep?.addEventListener('blur', buscarCep);
+  })();
+</script>

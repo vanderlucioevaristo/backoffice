@@ -2,6 +2,7 @@
 import LojaLayout from '../../../layouts/LojaLayout.astro';
 import { db, getLojaEmpresa, getSessionClient, CLIENT_SESSION_COOKIE, IDLE_TIMEOUT_SEC } from '../../../lib/auth';
 import { verificarPagamentoInfinitePay } from '../../../lib/empresa-service';
+import { cancelarPedidoLoja } from '../../../lib/loja-pedidos';
 import { formatMoney, formatQty } from '../../../lib/validate';
 
 const empCodigo = String(Astro.params.empresa ?? '').toLowerCase();
@@ -36,82 +37,11 @@ if (Astro.request.method === 'POST') {
   const acao = String(f.get('_acao') ?? '');
   if (acao === 'cancelar_pedido') {
     const pedCancelId = Number(f.get('pedido_id')) || 0;
-    const pedAlvo = pedCancelId
-      ? await db()
-          .prepare(
-            `SELECT id, status, COALESCE(pagamento_status, 'PENDENTE') AS pagamento_status
-               FROM loja_pedidos
-              WHERE id = ? AND empresa_id = ? AND parceiro_id = ?`,
-          )
-          .bind(pedCancelId, empresa.id, cliente.id)
-          .first<{ id: number; status: string; pagamento_status: string }>()
-      : null;
-
-    if (!pedAlvo) {
-      msgErro = 'Pedido não encontrado.';
-    } else if (pedAlvo.status === 'cancelado') {
-      msgErro = `O Pedido #${pedAlvo.id} já está cancelado.`;
-    } else if (pedAlvo.pagamento_status === 'PAGO') {
-      msgErro = `O Pedido #${pedAlvo.id} já consta como pago e não pode ser cancelado diretamente por aqui.`;
-    } else if (pedAlvo.status === 'entregue') {
-      msgErro = `O Pedido #${pedAlvo.id} já foi entregue e não pode ser cancelado.`;
-    } else {
-      // Estorna estoque dos itens e cancela o pedido
-      const { results: itensEstorno } = await db()
-        .prepare(
-          `SELECT i.produto_id, i.quantidade, pr.preco_custo
-             FROM loja_pedidos_itens i
-             JOIN produtos pr ON pr.id = i.produto_id AND pr.empresa_id = i.empresa_id
-            WHERE i.pedido_id = ? AND i.empresa_id = ?`,
-        )
-        .bind(pedAlvo.id, empresa.id)
-        .all<{ produto_id: number; quantidade: number; preco_custo: number }>();
-
-      for (const it of itensEstorno) {
-        const pr = await db()
-          .prepare('SELECT estoque_atual FROM produtos WHERE id = ? AND empresa_id = ?')
-          .bind(it.produto_id, empresa.id)
-          .first<{ estoque_atual: number }>();
-        const saldoAnt = Number(pr?.estoque_atual ?? 0);
-        const saldoPost = saldoAnt + Number(it.quantidade);
-
-        await db()
-          .prepare("UPDATE produtos SET estoque_atual = ?, atualizado_em = datetime('now') WHERE id = ? AND empresa_id = ?")
-          .bind(saldoPost, it.produto_id, empresa.id)
-          .run();
-
-        await db()
-          .prepare(
-            `INSERT INTO estoque_movimentacoes
-               (empresa_id, produto_id, tipo, origem, referencia_id, quantidade, saldo_anterior, saldo_posterior, custo_unitario, observacao)
-             VALUES (?, ?, 'E', 'CANCEL_PEDIDO', ?, ?, ?, ?, ?, ?)`,
-          )
-          .bind(
-            empresa.id,
-            it.produto_id,
-            pedAlvo.id,
-            Number(it.quantidade),
-            saldoAnt,
-            saldoPost,
-            Number(it.preco_custo ?? 0),
-            `Estorno p/ estoque — Cancelamento pelo cliente do Pedido #${pedAlvo.id}`,
-          )
-          .run();
-      }
-
-      await db()
-        .prepare(
-          `UPDATE loja_pedidos
-              SET status = 'cancelado',
-                  pagamento_status = 'CANCELADO',
-                  atualizado_em = datetime('now')
-            WHERE id = ? AND empresa_id = ? AND parceiro_id = ?`,
-        )
-        .bind(pedAlvo.id, empresa.id, cliente.id)
-        .run();
-
-      return Astro.redirect(`/loja/${empCodigo}/meus-pedidos?ok=cancelado&ped=${pedAlvo.id}`, 303);
+    const res = await cancelarPedidoLoja(db(), empresa.id, cliente.id, pedCancelId);
+    if (res.ok) {
+      return Astro.redirect(`/loja/${empCodigo}/meus-pedidos?ok=cancelado&ped=${res.pedidoId}`, 303);
     }
+    msgErro = res.erro;
   }
 }
 

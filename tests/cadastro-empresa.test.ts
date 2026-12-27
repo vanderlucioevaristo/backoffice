@@ -69,6 +69,8 @@ import {
   gerarHtmlDanfeNfe,
 } from '../src/lib/nfe-sefaz.ts';
 import { formatPhoneBr, formatDoc, validCPF, validCNPJ } from '../src/lib/validate.ts';
+import { cadastrarClienteLoja, atualizarClienteLoja } from '../src/lib/loja-clientes.ts';
+import { cancelarPedidoLoja, finalizarPedidoLoja } from '../src/lib/loja-pedidos.ts';
 
 /**
  * Cria um adaptador compatível com D1Database sobre um arquivo SQLite temporário vazio
@@ -2073,5 +2075,130 @@ describe('Cadastro de Empresa com Usuário (Banco Temporário Isolado)', () => {
       .first<any>();
     assert.equal(tk.parceiro_id, pj!.id);
     assert.equal(tk.usado_em, null);
+  });
+
+  test('front-end mobile: manifesto /m/, cadastro de cliente, checkout compartilhado e estorno de estoque', async () => {
+    const cad = await registrarEmpresaComUsuario(ctx.d1, {
+      codigo: 'lojamobile',
+      razao: 'LOJA MOBILE TESTE LTDA',
+      fantasia: 'Loja Mobile',
+      cnpj: '65.491.970/0001-82',
+      nome: 'Admin Mobile',
+      email: 'admin@lojamobile.com.br',
+      login: 'adminmobile',
+      senha: 'SenhaForte123!',
+    });
+    assert.equal(cad.ok, true);
+
+    const empresa = await ctx.d1
+      .prepare('SELECT * FROM empresas WHERE id = ?')
+      .bind(cad.empresaId)
+      .first<any>();
+    await ctx.d1
+      .prepare("UPDATE empresas SET nubank_pix_ativo = 1, nubank_chave_pix = 'pix@lojamobile.com' WHERE id = ?")
+      .bind(empresa.id)
+      .run();
+
+    const manifest = gerarManifestoPwaLoja(empresa, '/m');
+    assert.equal(manifest.start_url, '/m/lojamobile');
+    assert.equal(manifest.scope, '/m/lojamobile');
+    assert.equal(manifest.icons[0].src, '/m/lojamobile/icon.svg');
+    assert.equal(gerarManifestoPwaLoja(empresa).start_url, '/loja/lojamobile');
+
+    const fdCad = new FormData();
+    for (const [k, v] of [
+      ['tipo_pessoa', 'F'],
+      ['documento', '52998224725'],
+      ['nome', 'Cliente Mobile'],
+      ['email', 'cliente@mobile.com.br'],
+      ['senha', 'Senha123!'],
+      ['confirmar_senha', 'Senha123!'],
+      ['cep', '01001000'],
+      ['logradouro', 'Praça da Sé'],
+      ['numero', '100'],
+      ['bairro', 'Centro'],
+      ['cidade', 'São Paulo'],
+      ['uf', 'SP'],
+    ]) fdCad.set(k, v);
+
+    const cli = await cadastrarClienteLoja(ctx.d1, empresa, fdCad);
+    assert.equal(cli.erro, '');
+    assert.ok(cli.parceiroId > 0);
+
+    const fdErr = new FormData();
+    for (const [k, v] of fdCad.entries()) fdErr.set(k, v.toString());
+    fdErr.set('documento', '52998224726');
+    assert.equal((await cadastrarClienteLoja(ctx.d1, empresa, fdErr)).erro, 'CPF inválido.');
+    const fdUpd = new FormData();
+    for (const [k, v] of [
+      ['tipo_pessoa', 'F'],
+      ['documento', '52998224725'],
+      ['nome', 'Cliente Mobile Atualizado'],
+      ['email', 'cliente@mobile.com.br'],
+    ]) fdUpd.set(k, v);
+    assert.equal((await atualizarClienteLoja(ctx.d1, empresa, cli.parceiroId, fdUpd)).ok, true);
+
+    const prod = await ctx.d1
+      .prepare(
+        `INSERT INTO produtos (empresa_id, codigo, nome, preco_venda, estoque_atual, ativo)
+         VALUES (?, 'PROD-MOB', 'Produto Mobile', 50, 5, 1)
+         RETURNING id`,
+      )
+      .bind(empresa.id)
+      .first<{ id: number }>();
+    assert.ok(prod?.id);
+
+    await ctx.d1
+      .prepare('INSERT INTO loja_carrinho (empresa_id, parceiro_id, produto_id, quantidade) VALUES (?, ?, ?, 2)')
+      .bind(empresa.id, cli.parceiroId, prod!.id)
+      .run();
+
+    const cliente = {
+      id: cli.parceiroId,
+      nome: 'Cliente Mobile',
+      documento: '52998224725',
+      email: 'cliente@mobile.com.br',
+      empresaId: empresa.id,
+      empresaCodigo: 'lojamobile',
+    };
+
+    const fdPed = new FormData();
+    for (const [k, v] of [
+      ['_acao', 'finalizar'],
+      ['frete_codigo', 'RETIRADA'],
+      ['destinatario_nome', 'Cliente Mobile'],
+      ['forma_pagamento', 'PIX_NUBANK'],
+      ['momento_pagamento', 'FECHAMENTO'],
+    ]) fdPed.set(k, v);
+
+    const res = await finalizarPedidoLoja(
+      ctx.d1,
+      empresa,
+      cliente,
+      fdPed,
+      'https://loja.example.com',
+      new Date().toISOString(),
+      '',
+      '',
+      '/m',
+    );
+    assert.equal(res.erro, '');
+    assert.ok(res.pedidoConcluidoId > 0);
+    assert.equal(res.resumoPedidoConcluido?.valorTotal, 100);
+    assert.ok(res.resumoPedidoConcluido?.pixCopiaCola?.startsWith('000201'));
+
+    const estoqueApos = await ctx.d1
+      .prepare('SELECT estoque_atual FROM produtos WHERE id = ?')
+      .bind(prod!.id)
+      .first<{ estoque_atual: number }>();
+    assert.equal(Number(estoqueApos?.estoque_atual), 3);
+
+    const cancel = await cancelarPedidoLoja(ctx.d1, empresa.id, cliente.id, res.pedidoConcluidoId);
+    assert.equal(cancel.ok, true);
+    const estoqueEstornado = await ctx.d1
+      .prepare('SELECT estoque_atual FROM produtos WHERE id = ?')
+      .bind(prod!.id)
+      .first<{ estoque_atual: number }>();
+    assert.equal(Number(estoqueEstornado?.estoque_atual), 5);
   });
 });

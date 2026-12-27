@@ -1,0 +1,651 @@
+---
+import MobileLojaLayout from '../../../layouts/MobileLojaLayout.astro';
+import { db } from '../../../lib/auth';
+import { iconeCategoriaLoja, listarIdsFavoritosCliente, registrarConsultaCategoria, registrarInsercaoCarrinhoProduto } from '../../../lib/empresa-service';
+import { calcularResumoFreteVitrine } from '../../../lib/loja-pedidos';
+import { contextoMobile, redirectLoginMobile } from '../../../lib/loja-mobile';
+import { formatMoney, formatQty, nowLocalIso, onlyDigits, parseNum } from '../../../lib/validate';
+
+const empCodigo = String(Astro.params.empresa ?? '').toLowerCase();
+const ctx = await contextoMobile(empCodigo, Astro.cookies);
+if (!ctx.empresa) return new Response('Loja não encontrada.', { status: 404 });
+const { empresa, cliente, tokenInvalido, qtdCarrinho } = ctx;
+if (!cliente) return redirectLoginMobile(empCodigo, tokenInvalido);
+
+const base = `/m/${empCodigo}`;
+const sp = Astro.url.searchParams;
+const cat = (sp.get('cat') ?? '').trim();
+const q = (sp.get('q') ?? '').trim().slice(0, 80);
+const somenteFavoritos = sp.get('fav') === '1';
+const msgOk = sp.get('add') === 'ok'
+  ? `"${(sp.get('add_prod') ?? '').trim() || 'Produto'}" foi adicionado ao carrinho!`
+  : '';
+const msgErro = sp.get('add') === 'err' ? 'Este produto não está mais disponível em estoque.' : '';
+
+if (Astro.request.method === 'POST') {
+  const f = await Astro.request.formData();
+  const produtoId = Number(f.get('produto_id')) || 0;
+  const qtd = Math.max(1, parseNum(f.get('quantidade'), 1));
+  const prod = await db()
+    .prepare('SELECT id, nome, estoque_atual FROM produtos WHERE id = ? AND empresa_id = ? AND ativo = 1 AND estoque_atual >= 1')
+    .bind(produtoId, empresa.id)
+    .first<{ id: number; nome: string; estoque_atual: number }>();
+
+  const redirectParams = new URLSearchParams();
+  if (cat) redirectParams.set('cat', cat);
+  if (q) redirectParams.set('q', q);
+  if (somenteFavoritos) redirectParams.set('fav', '1');
+
+  if (!prod) {
+    redirectParams.set('add', 'err');
+  } else {
+    const noCarrinho = await db()
+      .prepare('SELECT quantidade FROM loja_carrinho WHERE empresa_id = ? AND parceiro_id = ? AND produto_id = ?')
+      .bind(empresa.id, cliente.id, prod.id)
+      .first<{ quantidade: number }>();
+    const novaQtd = Math.min(prod.estoque_atual, Number(noCarrinho?.quantidade ?? 0) + qtd);
+    await db()
+      .prepare(
+        `INSERT INTO loja_carrinho (empresa_id, parceiro_id, produto_id, quantidade)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (empresa_id, parceiro_id, produto_id)
+         DO UPDATE SET quantidade = excluded.quantidade`,
+      )
+      .bind(empresa.id, cliente.id, prod.id, novaQtd)
+      .run();
+    await registrarInsercaoCarrinhoProduto(db(), empresa.id, prod.id, cliente.id);
+    redirectParams.set('add', 'ok');
+    redirectParams.set('add_prod', prod.nome.slice(0, 120));
+  }
+  return new Response(null, { status: 303, headers: { Location: `${base}?${redirectParams.toString()}` } });
+}
+
+const agora = nowLocalIso();
+const idsFavoritos = new Set<number>(await listarIdsFavoritosCliente(db(), empresa.id, cliente.id));
+
+const { results: categoriasRows } = await db()
+  .prepare(
+    `SELECT COALESCE(NULLIF(TRIM(p.categoria), ''), 'Geral') AS categoria,
+            COUNT(*) AS qtd,
+            MAX(c.icone) AS icone,
+            COALESCE(MIN(c.ordem), 999) AS ordem_cat
+       FROM produtos p
+       LEFT JOIN categorias c
+         ON c.empresa_id = p.empresa_id
+        AND c.ativa = 1
+        AND LOWER(TRIM(c.nome)) = LOWER(COALESCE(NULLIF(TRIM(p.categoria), ''), 'Geral'))
+      WHERE p.empresa_id = ? AND p.ativo = 1 AND p.estoque_atual >= 1
+      GROUP BY COALESCE(NULLIF(TRIM(p.categoria), ''), 'Geral')
+      ORDER BY ordem_cat ASC, categoria COLLATE NOCASE`,
+  )
+  .bind(empresa.id)
+  .all<{ categoria: string; qtd: number; icone: string | null }>();
+
+const where = ['p.empresa_id = ?', 'p.ativo = 1', 'p.estoque_atual >= 1'];
+const args: unknown[] = [empresa.id];
+if (cat) {
+  await registrarConsultaCategoria(db(), empresa.id, cat);
+  if (cat === 'Geral') {
+    where.push("(p.categoria IS NULL OR TRIM(p.categoria) = '' OR p.categoria = 'Geral')");
+  } else {
+    where.push('p.categoria = ?');
+    args.push(cat);
+  }
+}
+if (q) {
+  where.push('(p.nome LIKE ? OR p.descricao LIKE ? OR p.marca LIKE ? OR p.codigo LIKE ?)');
+  args.push(`%${q}%`, `%${q}%`, `%${q}%`, `%${q}%`);
+}
+if (somenteFavoritos) {
+  where.push('EXISTS (SELECT 1 FROM loja_favoritos lf WHERE lf.empresa_id = p.empresa_id AND lf.parceiro_id = ? AND lf.produto_id = p.id)');
+  args.push(cliente.id);
+}
+
+type Produto = {
+  id: number;
+  codigo: string | null;
+  nome: string;
+  descricao: string | null;
+  categoria: string | null;
+  marca: string | null;
+  unidade: string;
+  preco_venda: number;
+  estoque_atual: number;
+  foto: string | null;
+  peso_kg: number;
+  comprimento_cm: number;
+  largura_cm: number;
+  altura_cm: number;
+  somente_retirada: number;
+  preco_oferta: number | null;
+  titulo_oferta: string | null;
+};
+
+const { results: produtosRows } = await db()
+  .prepare(
+    `SELECT p.id, p.codigo, p.nome, p.descricao, p.categoria, p.marca, p.unidade,
+            p.preco_venda, p.estoque_atual, p.foto,
+            COALESCE(p.peso_kg, 0.3) AS peso_kg,
+            COALESCE(p.comprimento_cm, 16) AS comprimento_cm,
+            COALESCE(p.largura_cm, 11) AS largura_cm,
+            COALESCE(p.altura_cm, 5) AS altura_cm,
+            COALESCE(p.somente_retirada, 0) AS somente_retirada,
+            o.preco_oferta, o.titulo_oferta
+       FROM produtos p
+       LEFT JOIN loja_ofertas o
+         ON o.produto_id = p.id
+        AND o.empresa_id = p.empresa_id
+        AND o.ativa = 1
+        AND (o.inicio_em IS NULL OR o.inicio_em = '' OR o.inicio_em <= ?)
+        AND (o.fim_em IS NULL OR o.fim_em = '' OR o.fim_em >= ?)
+      WHERE ${where.join(' AND ')}
+      ORDER BY p.nome COLLATE NOCASE`,
+  )
+  .bind(agora, agora, ...args)
+  .all<Produto>();
+
+const rowClienteCep = await db()
+  .prepare('SELECT cep FROM parceiros WHERE id = ? AND empresa_id = ?')
+  .bind(cliente.id, empresa.id)
+  .first<{ cep: string | null }>();
+const cepClienteLimpo = onlyDigits(rowClienteCep?.cep ?? '');
+const freteDe = (p: Produto) =>
+  calcularResumoFreteVitrine({
+    freteProvedor: empresa.frete_provedor,
+    mostrarFreteVitrine: empresa.mostrar_frete_vitrine,
+    cepCliente: cepClienteLimpo,
+    cepOrigem: empresa.cep_origem || '01001000',
+    somenteRetirada: p.somente_retirada,
+    pesoKg: p.peso_kg,
+    comprimentoCm: p.comprimento_cm,
+    larguraCm: p.largura_cm,
+    alturaCm: p.altura_cm,
+    precoUnit: p.preco_oferta ?? p.preco_venda,
+  });
+
+const produtos = produtosRows.map((p) => ({ ...p, freteResumo: freteDe(p).curto }));
+
+const { results: ofertas } = await db()
+  .prepare(
+    `SELECT o.id AS oferta_id, o.titulo_oferta, o.preco_oferta,
+            p.id, p.nome, p.unidade, p.preco_venda, p.estoque_atual, p.foto,
+            COALESCE(p.peso_kg, 0.3) AS peso_kg,
+            COALESCE(p.comprimento_cm, 16) AS comprimento_cm,
+            COALESCE(p.largura_cm, 11) AS largura_cm,
+            COALESCE(p.altura_cm, 5) AS altura_cm,
+            COALESCE(p.somente_retirada, 0) AS somente_retirada
+       FROM loja_ofertas o
+       JOIN produtos p ON p.id = o.produto_id AND p.empresa_id = o.empresa_id
+      WHERE o.empresa_id = ?
+        AND o.ativa = 1
+        AND (o.inicio_em IS NULL OR o.inicio_em = '' OR o.inicio_em <= ?)
+        AND (o.fim_em IS NULL OR o.fim_em = '' OR o.fim_em >= ?)
+        AND p.ativo = 1
+        AND p.estoque_atual >= 1
+      ORDER BY o.ordem ASC, o.id DESC
+      LIMIT 12`,
+  )
+  .bind(empresa.id, agora, agora)
+  .all<Produto & { oferta_id: number }>();
+
+const precoDe = (p: Produto) => Number(p.preco_oferta ?? p.preco_venda);
+const descontoDe = (p: Produto) =>
+  p.preco_oferta && p.preco_venda > p.preco_oferta
+    ? Math.round((1 - p.preco_oferta / p.preco_venda) * 100)
+    : 0;
+const mapaProdutos = new Map<number, Produto>(produtos.map((p) => [p.id, p]));
+const ofertasExibidas = ofertas.map((o) => mapaProdutos.get(o.id) ?? o);
+const semFiltro = !cat && !q && !somenteFavoritos;
+---
+<MobileLojaLayout
+  title="Catálogo"
+  empresa={empresa}
+  cliente={cliente}
+  qtdCarrinho={qtdCarrinho}
+  abaAtiva="inicio"
+>
+  <form slot="extra" class="m-search" method="get" action={base}>
+    <input type="search" name="q" value={q} placeholder="Buscar produtos na loja" aria-label="Buscar produtos" />
+    <button type="submit" aria-label="Buscar">🔍</button>
+  </form>
+
+  {(msgOk || msgErro) && (
+    <div class:list={['m-alert', msgOk ? 'm-alert-ok' : 'm-alert-err']}>{msgOk || msgErro}</div>
+  )}
+
+  <nav class="m-chips" aria-label="Categorias">
+    <a href={base} class:list={['m-chip', { ativo: semFiltro }]}>✨ Todos</a>
+    <a href={`${base}?fav=1`} class:list={['m-chip', { ativo: somenteFavoritos }]}>❤️ Favoritos</a>
+    {categoriasRows.map((c) => (
+      <a
+        href={`${base}?cat=${encodeURIComponent(c.categoria)}`}
+        class:list={['m-chip', { ativo: cat === c.categoria }]}
+      >
+        {iconeCategoriaLoja(c.categoria, c.icone)} {c.categoria}
+      </a>
+    ))}
+  </nav>
+
+  {semFiltro && ofertasExibidas.length > 0 && (
+    <section class="m-section">
+      <div class="m-section-head">
+        <span>Ofertas do dia</span>
+        <span class="m-muted">{ofertasExibidas.length} itens</span>
+      </div>
+      <div class="m-carousel">
+        {ofertasExibidas.map((p) => (
+          <article class="m-offer" data-abrir-produto={p.id}>
+            {p.foto
+              ? <img src={p.foto} alt={p.nome} loading="lazy" />
+              : <div class="m-photo-empty">📦</div>}
+            <div class="m-offer-body">
+              {descontoDe(p) > 0 && <span class="m-off-disc">-{descontoDe(p)}%</span>}
+              <strong class="m-off-title">{p.titulo_oferta || p.nome}</strong>
+              <div class="m-price">{formatMoney(precoDe(p))}</div>
+              {p.preco_oferta && <div class="m-old-price">{formatMoney(p.preco_venda)}</div>}
+            </div>
+          </article>
+        ))}
+      </div>
+    </section>
+  )}
+
+  <section class="m-section">
+    <div class="m-section-head">
+      <span>{somenteFavoritos ? 'Meus favoritos' : cat ? cat : q ? `Busca: "${q}"` : 'Todos os produtos'}</span>
+      <span class="m-muted">{produtos.length} itens</span>
+    </div>
+
+    {produtos.length === 0 ? (
+      <div class="m-card m-empty">
+        <div style="font-size:32px">🔎</div>
+        <strong>Nenhum produto encontrado</strong>
+        <span class="m-muted">Tente outra categoria ou limpe a busca.</span>
+        <a href={base} class="m-btn m-btn-outline">Ver todos os produtos</a>
+      </div>
+    ) : (
+      <div class="m-grid">
+        {produtos.map((p) => (
+          <article class="m-card m-prod" data-abrir-produto={p.id}>
+            <div class="m-prod-media">
+              {p.foto
+                ? <img src={p.foto} alt={p.nome} loading="lazy" />
+                : <div class="m-photo-empty">📦</div>}
+              {descontoDe(p) > 0 && <span class="m-disc">-{descontoDe(p)}%</span>}
+              <button
+                type="button"
+                class:list={['m-fav', { ativo: idsFavoritos.has(p.id) }]}
+                data-fav={p.id}
+                aria-label="Favoritar produto"
+              >{idsFavoritos.has(p.id) ? '❤️' : '🤍'}</button>
+            </div>
+            <div class="m-prod-body">
+              <div class="m-prod-name">{p.nome}</div>
+              <div class="m-price">{formatMoney(precoDe(p))}</div>
+              {p.preco_oferta && <div class="m-old-price">{formatMoney(p.preco_venda)}</div>}
+              <div class="m-prod-foot">
+                <span class="m-muted">{formatQty(p.estoque_atual)} {p.unidade}</span>
+                <button type="button" class="m-add" data-add={p.id} aria-label={`Adicionar ${p.nome}`}>+</button>
+              </div>
+            </div>
+          </article>
+        ))}
+      </div>
+    )}
+  </section>
+
+  <div slot="sheet" class="m-sheet-bg" id="sheetBg">
+    <div class="m-sheet" id="sheetConteudo"></div>
+  </div>
+</MobileLojaLayout>
+
+<style>
+  .m-search {
+    display: flex;
+    gap: 6px;
+    padding: 0 12px 10px;
+  }
+  .m-search input {
+    flex: 1;
+    min-width: 0;
+    height: 40px;
+    border: 0;
+    border-radius: 12px;
+    padding: 0 14px;
+    background: #fff;
+    color: #111827;
+    font: inherit;
+    font-size: 14px;
+    outline: none;
+  }
+  .m-search button {
+    width: 40px;
+    height: 40px;
+    border: 0;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, .3);
+    cursor: pointer;
+  }
+  .m-chips {
+    display: flex;
+    gap: 8px;
+    overflow-x: auto;
+    padding: 2px 0 12px;
+    scrollbar-width: none;
+  }
+  .m-chips::-webkit-scrollbar { display: none; }
+  .m-chip {
+    flex: none;
+    padding: 8px 12px;
+    border-radius: 999px;
+    background: #fff;
+    border: 1px solid #e5e7eb;
+    color: #374151;
+    font-size: 13px;
+    font-weight: 600;
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  .m-chip.ativo {
+    background: var(--mPr);
+    border-color: var(--mPr);
+    color: #fff;
+  }
+  .m-section { margin-bottom: 18px; }
+  .m-section-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    margin-bottom: 9px;
+    font-weight: 800;
+    font-size: 15px;
+  }
+  .m-section-head .m-muted { font-weight: 500; font-size: 12px; }
+  .m-carousel {
+    display: flex;
+    gap: 10px;
+    overflow-x: auto;
+    padding-bottom: 6px;
+    scroll-snap-type: x mandatory;
+    scrollbar-width: none;
+  }
+  .m-carousel::-webkit-scrollbar { display: none; }
+  .m-offer {
+    flex: 0 0 168px;
+    background: #fff;
+    border-radius: 16px;
+    overflow: hidden;
+    border: 1px solid rgba(0, 0, 0, .05);
+    scroll-snap-align: start;
+    cursor: pointer;
+  }
+  .m-offer img, .m-prod-media img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .m-offer > img { height: 118px; }
+  .m-photo-empty {
+    width: 100%;
+    height: 100%;
+    min-height: 90px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #f3f4f6;
+    font-size: 32px;
+  }
+  .m-offer-body { padding: 8px 10px 10px; }
+  .m-off-disc, .m-disc {
+    display: inline-block;
+    background: #e11d48;
+    color: #fff;
+    font-size: 10px;
+    font-weight: 800;
+    padding: 2px 6px;
+    border-radius: 6px;
+  }
+  .m-off-title {
+    display: block;
+    font-size: 13px;
+    line-height: 1.3;
+    margin-top: 4px;
+    min-height: 34px;
+  }
+  .m-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .m-prod { overflow: hidden; cursor: pointer; }
+  .m-prod-media {
+    position: relative;
+    height: 132px;
+    background: #f3f4f6;
+  }
+  .m-prod-media .m-disc { position: absolute; top: 8px; left: 8px; }
+  .m-fav {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 32px;
+    height: 32px;
+    border: 0;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, .92);
+    font-size: 15px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .m-fav.ativo { background: #fff1f2; }
+  .m-prod-body { padding: 9px 10px 10px; }
+  .m-prod-name {
+    font-size: 13px;
+    line-height: 1.3;
+    min-height: 34px;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .m-price { font-size: 16px; font-weight: 800; margin-top: 4px; color: var(--mTx); }
+  .m-old-price { font-size: 11px; color: #9ca3af; text-decoration: line-through; }
+  .m-prod-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-top: 8px;
+    font-size: 11px;
+    gap: 6px;
+  }
+  .m-add {
+    width: 34px;
+    height: 34px;
+    border: 0;
+    border-radius: 10px;
+    background: var(--mPr);
+    color: #fff;
+    font-size: 22px;
+    font-weight: 700;
+    line-height: 1;
+    cursor: pointer;
+  }
+  .m-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    padding: 30px 16px;
+    text-align: center;
+  }
+  .m-sheet-foto {
+    width: 100%;
+    height: 200px;
+    border-radius: 14px;
+    object-fit: cover;
+    background: #f3f4f6;
+  }
+  .m-sheet-foto-vazia {
+    width: 100%;
+    height: 140px;
+    border-radius: 14px;
+    background: #f3f4f6;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 52px;
+  }
+  .m-sheet h2 { margin: 12px 0 4px; font-size: 19px; }
+  .m-sheet-preco { font-size: 24px; font-weight: 900; }
+  .m-sheet-frete {
+    font-size: 12px;
+    color: #4b5563;
+    background: #f9fafb;
+    border-radius: 10px;
+    padding: 8px 10px;
+    margin: 10px 0;
+  }
+  .m-sheet-desc { font-size: 13px; color: #4b5563; margin: 8px 0 14px; }
+  .m-qty {
+    display: inline-flex;
+    align-items: center;
+    gap: 14px;
+    background: #f3f4f6;
+    border-radius: 12px;
+    padding: 4px;
+  }
+  .m-qty button {
+    width: 36px;
+    height: 36px;
+    border: 0;
+    border-radius: 9px;
+    background: #fff;
+    font-size: 18px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .m-sheet-acao {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    margin-top: 14px;
+  }
+  .m-sheet-acao .m-btn { flex: 1; }
+</style>
+
+<script define:vars={{ codigo: empCodigo, itens: produtos }}>
+  const sheetBg = document.getElementById('sheetBg');
+  const sheetConteudo = document.getElementById('sheetConteudo');
+  let qtdSelecionada = 1;
+  let produtoSelecionado = null;
+
+  function escapar(s) {
+    return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function abrirProduto(id) {
+    const p = itens.find((x) => Number(x.id) === Number(id));
+    if (!p || !sheetBg || !sheetConteudo) return;
+    produtoSelecionado = p;
+    qtdSelecionada = 1;
+    const preco = Number(p.preco_oferta ?? p.preco_venda);
+    sheetConteudo.innerHTML = `
+      <div class="m-sheet-bar"></div>
+      ${p.foto ? `<img class="m-sheet-foto" src="${escapar(p.foto)}" alt="${escapar(p.nome)}" />` : '<div class="m-sheet-foto-vazia">📦</div>'}
+      <h2>${escapar(p.nome)}</h2>
+      <div class="m-sheet-preco">R$ ${preco.toFixed(2).replace('.', ',')}</div>
+      ${p.preco_oferta ? `<div class="m-old-price">De R$ ${Number(p.preco_venda).toFixed(2).replace('.', ',')}</div>` : ''}
+      <div class="m-sheet-frete">${escapar(p.freteResumo || '🚚 Frete calculado no carrinho')} · Disponível: ${p.estoque_atual} ${escapar(p.unidade)}</div>
+      ${p.descricao ? `<div class="m-sheet-desc">${escapar(p.descricao)}</div>` : ''}
+      <div class="m-qty">
+        <button type="button" id="qtyMenos">−</button>
+        <strong id="qtyValor">1</strong>
+        <button type="button" id="qtyMais">+</button>
+      </div>
+      <div class="m-sheet-acao">
+        <form method="post" action="/m/${escapar(codigo)}" style="flex:1">
+          <input type="hidden" name="produto_id" value="${p.id}" />
+          <input type="hidden" name="quantidade" id="qtdInput" value="1" />
+          <button class="m-btn" type="submit" style="width:100%">Adicionar ao carrinho</button>
+        </form>
+        <button type="button" class="m-btn m-btn-outline" id="fecharSheet" aria-label="Fechar">✕</button>
+      </div>`;
+    sheetBg.classList.add('aberto');
+    document.getElementById('fecharSheet')?.addEventListener('click', fecharProduto);
+    document.getElementById('qtyMenos')?.addEventListener('click', () => ajustarQtd(-1));
+    document.getElementById('qtyMais')?.addEventListener('click', () => ajustarQtd(1));
+  }
+
+  function ajustarQtd(delta) {
+    if (!produtoSelecionado) return;
+    const max = Number(produtoSelecionado.estoque_atual) || 1;
+    qtdSelecionada = Math.min(max, Math.max(1, qtdSelecionada + delta));
+    const qtyValor = document.getElementById('qtyValor');
+    const qtdInput = document.getElementById('qtdInput');
+    if (qtyValor) qtyValor.textContent = String(qtdSelecionada);
+    if (qtdInput) qtdInput.value = String(qtdSelecionada);
+  }
+
+  function fecharProduto() {
+    sheetBg?.classList.remove('aberto');
+    produtoSelecionado = null;
+  }
+
+  sheetBg?.addEventListener('click', (e) => {
+    if (e.target === sheetBg) fecharProduto();
+  });
+
+  document.querySelectorAll('[data-abrir-produto]').forEach((el) => {
+    el.addEventListener('click', (e) => {
+      if (e.target.closest('[data-fav], [data-add]')) return;
+      abrirProduto(el.getAttribute('data-abrir-produto'));
+    });
+  });
+
+  document.querySelectorAll('[data-add]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const form = document.createElement('form');
+      form.method = 'post';
+      form.action = '/m/' + codigo;
+      for (const [k, v] of [['produto_id', btn.getAttribute('data-add')], ['quantidade', '1']]) {
+        const inp = document.createElement('input');
+        inp.type = 'hidden';
+        inp.name = k;
+        inp.value = v;
+        form.appendChild(inp);
+      }
+      document.body.appendChild(form);
+      form.submit();
+    });
+  });
+
+  document.querySelectorAll('[data-fav]').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const id = Number(btn.getAttribute('data-fav'));
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/loja-favoritos', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ empresa: codigo, produtoId: id }),
+        });
+        const data = await res.json();
+        if (data.sessaoExpirada) {
+          location.href = '/m/' + codigo + '/login?expirado=1';
+          return;
+        }
+        if (data.ok) {
+          const ativo = Boolean(data.favoritado);
+          btn.classList.toggle('ativo', ativo);
+          btn.textContent = ativo ? '❤️' : '🤍';
+        }
+      } catch {}
+      btn.disabled = false;
+    });
+  });
+</script>

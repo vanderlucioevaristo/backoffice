@@ -1,0 +1,417 @@
+---
+import MobileLojaLayout from '../../../layouts/MobileLojaLayout.astro';
+import { db } from '../../../lib/auth';
+import { carregarItensCarrinho, finalizarPedidoLoja, type ResumoPedidoConcluido } from '../../../lib/loja-pedidos';
+import { contextoMobile, redirectLoginMobile } from '../../../lib/loja-mobile';
+import { formatMoney, formatQty, nowLocalIso, onlyDigits, parseNum } from '../../../lib/validate';
+
+const empCodigo = String(Astro.params.empresa ?? '').toLowerCase();
+const ctx = await contextoMobile(empCodigo, Astro.cookies);
+if (!ctx.empresa) return new Response('Loja não encontrada.', { status: 404 });
+const { empresa, cliente, tokenInvalido, qtdCarrinho } = ctx;
+if (!cliente) return redirectLoginMobile(empCodigo, tokenInvalido);
+
+const base = `/m/${empCodigo}`;
+const agora = nowLocalIso();
+const dadosCliente = await db()
+  .prepare('SELECT cep, logradouro, numero, complemento, bairro, cidade, uf FROM parceiros WHERE id = ? AND empresa_id = ?')
+  .bind(cliente.id, empresa.id)
+  .first<{
+    cep: string | null;
+    logradouro: string | null;
+    numero: string | null;
+    complemento: string | null;
+    bairro: string | null;
+    cidade: string | null;
+    uf: string | null;
+  }>();
+const cepClienteOriginal = onlyDigits(dadosCliente?.cep ?? '');
+const enderecoClienteFormatado = [
+  [dadosCliente?.logradouro, dadosCliente?.numero].filter(Boolean).join(', '),
+  dadosCliente?.complemento,
+  dadosCliente?.bairro,
+  [dadosCliente?.cidade, dadosCliente?.uf].filter(Boolean).join('/'),
+  cepClienteOriginal ? `CEP ${cepClienteOriginal.replace(/^(\d{5})(\d{3})$/, '$1-$2')}` : '',
+]
+  .filter(Boolean)
+  .join(' · ');
+
+let cepEntrega = cepClienteOriginal;
+let erro = '';
+let pedidoConcluidoId = 0;
+let resumoPedidoConcluido: ResumoPedidoConcluido | null = null;
+
+if (Astro.request.method === 'POST') {
+  const f = await Astro.request.formData();
+  const acao = String(f.get('_acao') ?? '');
+
+  if (acao === 'remover') {
+    const pid = Number(f.get('produto_id')) || 0;
+    await db()
+      .prepare('DELETE FROM loja_carrinho WHERE empresa_id = ? AND parceiro_id = ? AND produto_id = ?')
+      .bind(empresa.id, cliente.id, pid)
+      .run();
+    return new Response(null, { status: 303, headers: { Location: `${base}/carrinho` } });
+  } else if (acao === 'atualizar') {
+    const pid = Number(f.get('produto_id')) || 0;
+    const qtd = parseNum(f.get('quantidade'), 0);
+    if (qtd <= 0) {
+      await db()
+        .prepare('DELETE FROM loja_carrinho WHERE empresa_id = ? AND parceiro_id = ? AND produto_id = ?')
+        .bind(empresa.id, cliente.id, pid)
+        .run();
+    } else {
+      const pr = await db()
+        .prepare('SELECT estoque_atual FROM produtos WHERE id = ? AND empresa_id = ? AND ativo = 1')
+        .bind(pid, empresa.id)
+        .first<{ estoque_atual: number }>();
+      const maxQtd = Math.min(qtd, Number(pr?.estoque_atual ?? 0));
+      if (maxQtd >= 1) {
+        await db()
+          .prepare('UPDATE loja_carrinho SET quantidade = ? WHERE empresa_id = ? AND parceiro_id = ? AND produto_id = ?')
+          .bind(maxQtd, empresa.id, cliente.id, pid)
+          .run();
+      }
+    }
+    return new Response(null, { status: 303, headers: { Location: `${base}/carrinho` } });
+  } else if (acao === 'finalizar') {
+    const res = await finalizarPedidoLoja(
+      db(),
+      empresa,
+      cliente,
+      f,
+      Astro.url.origin,
+      agora,
+      enderecoClienteFormatado,
+      cepClienteOriginal,
+      '/m',
+    );
+    erro = res.erro;
+    pedidoConcluidoId = res.pedidoConcluidoId;
+    resumoPedidoConcluido = res.resumoPedidoConcluido;
+    cepEntrega = res.cepEntrega;
+  }
+}
+
+const itens = pedidoConcluidoId ? [] : await carregarItensCarrinho(db(), empresa.id, cliente.id, agora);
+const subtotal = itens.reduce((acc, it) => acc + it.quantidade * it.preco_venda, 0);
+const somenteRetirada =
+  empresa.frete_provedor === 'SEM_ENTREGA' || itens.some((it) => Number(it.somente_retirada) === 1);
+const cepFmt = cepEntrega.replace(/^(\d{5})(\d{3})$/, '$1-$2');
+const pagamentoPix = empresa.nubank_pix_ativo === 1;
+const pagamentoLink = empresa.nubank_link_ativo === 1;
+const pagamentoInfinite = empresa.infinitepay_ativo === 1;
+---
+<MobileLojaLayout title="Carrinho" empresa={empresa} cliente={cliente} qtdCarrinho={qtdCarrinho} abaAtiva="carrinho">
+  {erro && <div class="m-alert m-alert-err">{erro}</div>}
+
+  {resumoPedidoConcluido ? (
+    <div class="m-sucesso">
+      <div class="m-check">✓</div>
+      <h1>Pedido #{pedidoConcluidoId} confirmado!</h1>
+      <p class="m-muted">Seu pedido foi registrado em {empresa.nome}. Acompanhe o status a qualquer momento.</p>
+
+      <div class="m-card m-resumo">
+        <div class="m-linha"><span>Subtotal dos produtos</span><b>{formatMoney(resumoPedidoConcluido.valorTotal - resumoPedidoConcluido.valorFrete)}</b></div>
+        <div class="m-linha"><span>{resumoPedidoConcluido.freteModalidade}</span><b>{resumoPedidoConcluido.valorFrete > 0 ? formatMoney(resumoPedidoConcluido.valorFrete) : 'Grátis'}</b></div>
+        <div class="m-linha m-total"><span>Total</span><b>{formatMoney(resumoPedidoConcluido.valorTotal)}</b></div>
+        {resumoPedidoConcluido.enderecoEntregaResumo && (
+          <div class="m-linha m-info"><span>Entrega</span><span>{resumoPedidoConcluido.enderecoEntregaResumo}</span></div>
+        )}
+        {resumoPedidoConcluido.pagarNaRetirada && (
+          <div class="m-linha m-info"><span>Pagamento</span><span>A combinar na retirada</span></div>
+        )}
+      </div>
+
+      {resumoPedidoConcluido.pixCopiaCola && (
+        <div class="m-card m-pix">
+          <strong>Pague com Pix Copia e Cola</strong>
+          <p class="m-muted">Copie o código abaixo e cole no app do seu banco.</p>
+          <textarea class="m-input" rows="3" readonly id="pixCode">{resumoPedidoConcluido.pixCopiaCola}</textarea>
+          <button type="button" class="m-btn" id="copiarPix">Copiar código Pix</button>
+        </div>
+      )}
+
+      {(resumoPedidoConcluido.linkPagamento || resumoPedidoConcluido.infinitepayLink) && (
+        <div class="m-card m-pix">
+          <strong>Finalizar pagamento online</strong>
+          <div class="m-pag-btns">
+            {resumoPedidoConcluido.infinitepayLink && (
+              <a href={resumoPedidoConcluido.infinitepayLink} target="_blank" rel="noopener noreferrer" class="m-btn">Pagar com InfinitePay ↗</a>
+            )}
+            {resumoPedidoConcluido.linkPagamento && (
+              <a href={resumoPedidoConcluido.linkPagamento} target="_blank" rel="noopener noreferrer" class="m-btn m-btn-outline">Pagar com Nubank ↗</a>
+            )}
+          </div>
+        </div>
+      )}
+
+      <div class="m-acoes">
+        <a href={`${base}/meus-pedidos`} class="m-btn">Ver meus pedidos</a>
+        <a href={base} class="m-btn m-btn-ghost">Continuar comprando</a>
+      </div>
+    </div>
+  ) : itens.length === 0 ? (
+    <div class="m-card m-vazio">
+      <div style="font-size:44px">🛒</div>
+      <h1>Seu carrinho está vazio</h1>
+      <p class="m-muted">Explore os produtos e ofertas da loja para começar seu pedido.</p>
+      <a href={base} class="m-btn">Ver produtos</a>
+    </div>
+  ) : (
+    <>
+      <div class="m-lista-itens">
+        {itens.map((it) => (
+          <div class="m-card m-item-cart">
+            <div class="m-item-foto">
+              {it.foto ? <img src={it.foto} alt="" /> : <span>📦</span>}
+            </div>
+            <div class="m-item-info">
+              <strong>{it.nome}</strong>
+              <span class="m-muted">{formatQty(it.estoque_atual)} {it.unidade} disponíveis</span>
+              <b class="m-item-preco">{formatMoney(it.preco_venda * it.quantidade)}</b>
+              <div class="m-item-ctrl">
+                <form method="post" action={`${base}/carrinho`} class="m-stepper">
+                  <input type="hidden" name="_acao" value="atualizar" />
+                  <input type="hidden" name="produto_id" value={it.produto_id} />
+                  <button type="submit" name="quantidade" value={String(Math.max(1, it.quantidade - 1))} aria-label="Diminuir">−</button>
+                  <span>{it.quantidade}</span>
+                  <button type="submit" name="quantidade" value={String(Math.min(it.estoque_atual, it.quantidade + 1))} aria-label="Aumentar">+</button>
+                </form>
+                <form method="post" action={`${base}/carrinho`}>
+                  <input type="hidden" name="_acao" value="remover" />
+                  <input type="hidden" name="produto_id" value={it.produto_id} />
+                  <button type="submit" class="m-remover">Remover</button>
+                </form>
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div class="m-card m-subtotal">
+        <div class="m-linha"><span>Subtotal ({qtdCarrinho} itens)</span><b>{formatMoney(subtotal)}</b></div>
+        <span class="m-muted" style="font-size:12px">Frete e formas de pagamento no fechamento do pedido.</span>
+      </div>
+
+      <form method="post" action={`${base}/carrinho`} id="form-checkout" class="m-card m-checkout">
+        <input type="hidden" name="_acao" value="finalizar" />
+        <h2>Finalizar pedido</h2>
+
+        {somenteRetirada ? (
+          <input type="hidden" name="frete_codigo" value="RETIRADA" />
+          <div class="m-alert m-alert-ok">🏪 Este pedido é somente para retirada na loja (sem frete).</div>
+        ) : (
+          <div class="m-bloco-frete">
+            <input type="hidden" id="freteRetirada" name="frete_codigo" value="RETIRADA" disabled />
+            <label class="m-field">
+              CEP de entrega
+              <input id="inp-cep" class="m-input" name="cep_entrega" value={cepFmt} inputmode="numeric" maxlength="9" placeholder="00000-000" />
+            </label>
+            <button type="button" class="m-btn m-btn-outline" id="btnCotar" style="width:100%">Calcular frete</button>
+            <div id="opcoesFrete" class="m-opcoes"></div>
+            <label class="m-checkbox">
+              <input type="checkbox" id="chkRetirada" />
+              Quero retirar na loja (sem frete)
+            </label>
+          </div>
+        )}
+
+        <label class="m-field">
+          Nome de quem vai receber
+          <input class="m-input" name="destinatario_nome" value={cliente.nome} required />
+        </label>
+
+        {!somenteRetirada && (
+          <label class="m-checkbox">
+            <input type="checkbox" id="chkOutro" name="entrega_outro_endereco" value="1" />
+            Entregar em outro endereço
+          </label>
+        )}
+
+        {!somenteRetirada && (
+          <div id="outroEndereco" class="m-outro" style="display:none">
+            <label class="m-field">CEP<input id="inp-outro-cep" class="m-input" name="entrega_cep" inputmode="numeric" maxlength="9" /></label>
+            <label class="m-field">Logradouro<input class="m-input" name="entrega_logradouro" /></label>
+            <div class="m-row-2">
+              <label class="m-field">Número<input class="m-input" name="entrega_numero" /></label>
+              <label class="m-field">Complemento<input class="m-input" name="entrega_complemento" /></label>
+            </div>
+            <label class="m-field">Bairro<input class="m-input" name="entrega_bairro" /></label>
+            <div class="m-row-2">
+              <label class="m-field">Cidade<input class="m-input" name="entrega_cidade" /></label>
+              <label class="m-field">UF<input class="m-input" name="entrega_uf" maxlength="2" /></label>
+            </div>
+          </div>
+        )}
+
+        <div class="m-pag">
+          <strong>Forma de pagamento</strong>
+          {somenteRetirada && (
+            <label class="m-radio">
+              <input type="radio" name="forma_pagamento" value="PIX_NUBANK" checked /> PIX (Nubank)
+            </label>
+          )}
+          {!somenteRetirada && pagamentoPix && (
+            <label class="m-radio"><input type="radio" name="forma_pagamento" value="PIX_NUBANK" checked /> PIX Copia e Cola</label>
+          )}
+          {!somenteRetirada && pagamentoLink && (
+            <label class="m-radio"><input type="radio" name="forma_pagamento" value="LINK_NUBANK" /> Link Nubank</label>
+          )}
+          {!somenteRetirada && pagamentoInfinite && (
+            <label class="m-radio"><input type="radio" name="forma_pagamento" value="INFINITEPAY" /> Checkout InfinitePay</label>
+          )}
+        </div>
+
+        <label class="m-field">
+          Observações (opcional)
+          <textarea class="m-textarea" name="observacoes" maxlength="1000" placeholder="Ex.: ponto de referência, horário de entrega"></textarea>
+        </label>
+
+        <button class="m-btn" style="width:100%" type="submit">Confirmar pedido</button>
+      </form>
+    </>
+  )}
+</MobileLojaLayout>
+
+<style>
+  .m-lista-itens { display: flex; flex-direction: column; gap: 10px; margin-bottom: 12px; }
+  .m-item-cart { display: flex; gap: 10px; padding: 10px; }
+  .m-item-foto {
+    width: 82px;
+    height: 82px;
+    border-radius: 11px;
+    background: #f3f4f6;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 28px;
+    flex: none;
+  }
+  .m-item-foto img { width: 100%; height: 100%; object-fit: cover; }
+  .m-item-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  .m-item-info strong { font-size: 14px; line-height: 1.3; }
+  .m-item-info .m-muted { font-size: 11px; }
+  .m-item-preco { font-size: 15px; margin-top: 2px; }
+  .m-item-ctrl { display: flex; align-items: center; justify-content: space-between; margin-top: 6px; gap: 8px; }
+  .m-stepper { display: inline-flex; align-items: center; gap: 10px; background: #f3f4f6; border-radius: 9px; padding: 2px; }
+  .m-stepper button { width: 30px; height: 30px; border: 0; border-radius: 7px; background: #fff; font-weight: 800; font-size: 16px; cursor: pointer; }
+  .m-stepper span { font-weight: 800; font-size: 13px; min-width: 16px; text-align: center; }
+  .m-remover { border: 0; background: transparent; color: #b91c1c; font-size: 12px; font-weight: 700; cursor: pointer; }
+  .m-subtotal, .m-checkout { padding: 15px; display: flex; flex-direction: column; gap: 12px; margin-bottom: 12px; }
+  .m-linha { display: flex; justify-content: space-between; gap: 10px; font-size: 14px; }
+  .m-total { font-size: 18px; font-weight: 900; padding-top: 8px; border-top: 1px solid #e5e7eb; }
+  .m-info { font-size: 12px; color: #4b5563; }
+  .m-info span:last-child { text-align: right; max-width: 60%; }
+  .m-checkout h2 { margin: 0; font-size: 17px; }
+  .m-bloco-frete, .m-outro, .m-pag { display: flex; flex-direction: column; gap: 10px; }
+  .m-opcoes { display: flex; flex-direction: column; gap: 6px; }
+  .m-opcao-frete {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px;
+    border: 1px solid #d1d5db;
+    border-radius: 11px;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .m-opcao-frete.ativa { border-color: var(--mPr); background: color-mix(in srgb, var(--mPr) 8%, #fff); }
+  .m-opcao-frete b { margin-left: auto; }
+  .m-checkbox, .m-radio { display: flex; align-items: center; gap: 9px; font-size: 13px; font-weight: 600; cursor: pointer; }
+  .m-checkbox input, .m-radio input { width: 18px; height: 18px; accent-color: var(--mPr); }
+  .m-row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .m-pag { padding-top: 8px; border-top: 1px solid #e5e7eb; }
+  .m-sucesso, .m-vazio { display: flex; flex-direction: column; gap: 12px; align-items: center; text-align: center; padding: 10px 2px; }
+  .m-vazio { padding: 44px 18px; }
+  .m-sucesso h1, .m-vazio h1 { margin: 0; font-size: 22px; }
+  .m-sucesso > p, .m-vazio > p { margin: 0; font-size: 13px; }
+  .m-check { width: 64px; height: 64px; border-radius: 50%; background: #10b981; color: #fff; font-size: 34px; display: flex; align-items: center; justify-content: center; }
+  .m-resumo, .m-pix { width: 100%; padding: 15px; display: flex; flex-direction: column; gap: 9px; text-align: left; }
+  .m-pix p { margin: 0; font-size: 12px; }
+  .m-pag-btns, .m-acoes { display: flex; flex-direction: column; gap: 8px; width: 100%; }
+</style>
+
+<script define:vars={{ codigo: empCodigo, somenteRetirada }}>
+  (function () {
+    const chkOutro = document.getElementById('chkOutro');
+    const outroEndereco = document.getElementById('outroEndereco');
+    const chkRetirada = document.getElementById('chkRetirada');
+    const freteRetirada = document.getElementById('freteRetirada');
+    const inpCep = document.getElementById('inp-cep');
+    const btnCotar = document.getElementById('btnCotar');
+    const opcoesFrete = document.getElementById('opcoesFrete');
+    const form = document.getElementById('form-checkout');
+    const copiarPix = document.getElementById('copiarPix');
+
+    chkOutro?.addEventListener('change', () => {
+      if (outroEndereco) outroEndereco.style.display = chkOutro.checked ? 'flex' : 'none';
+    });
+
+    inpCep?.addEventListener('input', () => {
+      const d = (inpCep.value || '').replace(/\D/g, '').slice(0, 8);
+      inpCep.value = d.length > 5 ? d.slice(0, 5) + '-' + d.slice(5) : d;
+    });
+
+    chkRetirada?.addEventListener('change', () => {
+      const retirada = !!chkRetirada.checked;
+      if (freteRetirada) freteRetirada.disabled = !retirada;
+      if (opcoesFrete) {
+        opcoesFrete.style.display = retirada ? 'none' : '';
+        opcoesFrete.querySelectorAll('input[type="radio"]').forEach((r) => { r.disabled = retirada; });
+      }
+      if (inpCep) inpCep.disabled = retirada;
+      if (btnCotar) btnCotar.disabled = retirada;
+    });
+
+    btnCotar?.addEventListener('click', async () => {
+      const cep = (inpCep?.value || '').replace(/\D/g, '');
+      if (cep.length !== 8 || !opcoesFrete) return;
+      btnCotar.disabled = true;
+      opcoesFrete.innerHTML = '<span class="m-muted">Calculando frete...</span>';
+      try {
+        const res = await fetch('/api/calcular-frete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ empresa: codigo, cepDestino: cep }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.opcoes) {
+          opcoesFrete.innerHTML = '<span style="color:#b91c1c;font-size:13px">' + (data.erro || 'Não foi possível calcular o frete.') + '</span>';
+        } else {
+          opcoesFrete.innerHTML = data.opcoes.map((o, i) => `
+            <label class="m-opcao-frete ${i === 0 ? 'ativa' : ''}">
+              <input type="radio" name="frete_codigo" value="${o.codigo}" ${i === 0 ? 'checked' : ''} />
+              <span>${o.nome} · ${o.prazoDias}d úteis</span>
+              <b>R$ ${Number(o.valor).toFixed(2).replace('.', ',')}</b>
+            </label>`).join('');
+          opcoesFrete.querySelectorAll('.m-opcao-frete').forEach((el) => {
+            el.querySelector('input')?.addEventListener('change', () => {
+              opcoesFrete.querySelectorAll('.m-opcao-frete').forEach((x) => x.classList.remove('ativa'));
+              el.classList.add('ativa');
+            });
+          });
+        }
+      } catch {
+        opcoesFrete.innerHTML = '<span style="color:#b91c1c;font-size:13px">Erro ao calcular o frete.</span>';
+      }
+      btnCotar.disabled = false;
+    });
+
+    copiarPix?.addEventListener('click', async () => {
+      const ta = document.getElementById('pixCode');
+      if (!ta) return;
+      try {
+        await navigator.clipboard.writeText(ta.value);
+        copiarPix.textContent = '✓ Código copiado!';
+      } catch {
+        ta.select();
+        document.execCommand('copy');
+        copiarPix.textContent = '✓ Código copiado!';
+      }
+    });
+
+    if (!somenteRetirada) btnCotar?.click();
+  })();
+</script>

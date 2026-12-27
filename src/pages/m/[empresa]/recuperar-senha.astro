@@ -1,0 +1,99 @@
+---
+import MobileLojaLayout from '../../../layouts/MobileLojaLayout.astro';
+import { db, getLojaEmpresa } from '../../../lib/auth';
+import {
+  buscarTokenValido,
+  redefinirSenhaComToken,
+  solicitarRecuperacaoSenhaCliente,
+} from '../../../lib/loja-recuperacao';
+import { str, validEmail } from '../../../lib/validate';
+
+const empCodigo = String(Astro.params.empresa ?? '').toLowerCase();
+const empresa = await getLojaEmpresa(empCodigo);
+if (!empresa) return new Response('Loja não encontrada.', { status: 404 });
+
+const base = `/m/${empCodigo}`;
+const tokenUrl = (Astro.url.searchParams.get('token') ?? '').trim();
+let erro = '';
+let enviado = false;
+let redefinido = false;
+let email = '';
+let tokenValido = await buscarTokenValido(db(), empresa.id, tokenUrl);
+
+if (tokenUrl && !tokenValido) {
+  erro = 'Este link de redefinição é inválido ou expirou. Solicite um novo link informando seu e-mail.';
+}
+
+if (Astro.request.method === 'POST') {
+  const f = await Astro.request.formData();
+  if (String(f.get('_acao') ?? '') === 'redefinir') {
+    const tokenForm = str(f, 'token', 120);
+    const res = await redefinirSenhaComToken(
+      db(),
+      empresa,
+      tokenForm,
+      String(f.get('nova_senha') ?? ''),
+      String(f.get('confirmar_senha') ?? ''),
+    );
+    if (res.ok) {
+      redefinido = true;
+      tokenValido = null;
+    } else {
+      erro = res.erro;
+      tokenValido = await buscarTokenValido(db(), empresa.id, tokenForm);
+    }
+  } else {
+    email = str(f, 'email', 120).toLowerCase();
+    if (!email || !validEmail(email)) {
+      erro = 'Informe um endereço de e-mail válido.';
+    } else {
+      await solicitarRecuperacaoSenhaCliente(db(), empresa, email, Astro.url.origin, '/m');
+      enviado = true;
+    }
+  }
+}
+---
+<MobileLojaLayout title="Recuperar senha" empresa={empresa} bare>
+  <div class="m-rec">
+    <a href={`${base}/login`} class="m-voltar">← Voltar ao login</a>
+    <div class="m-ico">🔑</div>
+    <h1>Recuperar senha</h1>
+
+    {erro && <div class="m-alert m-alert-err">{erro}</div>}
+
+    {redefinido ? (
+      <div class="m-card m-bloco">
+        <div class="m-alert m-alert-ok">✅ Sua senha foi redefinida com sucesso!</div>
+        <a href={`${base}/login`} class="m-btn">Ir para o login</a>
+      </div>
+    ) : tokenValido ? (
+      <form method="post" class="m-card m-bloco">
+        <input type="hidden" name="_acao" value="redefinir" />
+        <input type="hidden" name="token" value={tokenUrl} />
+        <p class="m-muted" style="margin:0">Defina uma nova senha para <strong>{tokenValido.email}</strong>.</p>
+        <label class="m-field">Nova senha<input class="m-input" name="nova_senha" type="password" minlength="6" required autocomplete="new-password" /></label>
+        <label class="m-field">Confirmar senha<input class="m-input" name="confirmar_senha" type="password" minlength="6" required autocomplete="new-password" /></label>
+        <button class="m-btn" style="width:100%" type="submit">Salvar nova senha</button>
+      </form>
+    ) : enviado ? (
+      <div class="m-card m-bloco">
+        <div class="m-alert m-alert-ok">Se o e-mail estiver cadastrado, você receberá um link para redefinir sua senha nos próximos minutos.</div>
+        <a href={`${base}/login`} class="m-btn m-btn-outline">Voltar ao login</a>
+      </div>
+    ) : (
+      <form method="post" class="m-card m-bloco">
+        <p class="m-muted" style="margin:0">Informe seu e-mail cadastrado e enviaremos um link seguro para criar uma nova senha.</p>
+        <label class="m-field">E-mail<input class="m-input" name="email" type="email" value={email} required autocomplete="email" /></label>
+        <button class="m-btn" style="width:100%" type="submit">Enviar link de recuperação</button>
+      </form>
+    )}
+  </div>
+</MobileLojaLayout>
+
+<style>
+  .m-rec { padding: 6px 2px 20px; }
+  .m-voltar { color: var(--mPr); font-size: 13px; font-weight: 700; text-decoration: none; }
+  .m-ico { font-size: 40px; text-align: center; margin: 16px 0 6px; }
+  .m-rec h1 { text-align: center; margin: 0 0 16px; font-size: 22px; }
+  .m-bloco { padding: 18px; display: flex; flex-direction: column; gap: 14px; }
+</style>

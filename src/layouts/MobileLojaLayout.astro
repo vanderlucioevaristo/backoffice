@@ -1,0 +1,356 @@
+---
+import DocMaskScript from '../components/DocMaskScript.astro';
+import type { LojaEmpresa, SessionClient } from '../lib/auth';
+
+interface Props {
+  title: string;
+  empresa: LojaEmpresa;
+  cliente?: SessionClient | null;
+  qtdCarrinho?: number;
+  abaAtiva?: 'inicio' | 'busca' | 'carrinho' | 'pedidos' | 'perfil';
+  bare?: boolean;
+}
+
+const {
+  title,
+  empresa,
+  cliente = null,
+  qtdCarrinho = 0,
+  abaAtiva = '',
+  bare = false,
+} = Astro.props;
+const base = `/m/${empresa.codigo}`;
+const headerBg =
+  !empresa.cor_secundaria || empresa.cor_secundaria === '#111827' ? '#ffe600' : empresa.cor_secundaria;
+const primaryColor =
+  !empresa.cor_primaria || empresa.cor_primaria === '#2563eb' ? '#3483fa' : empresa.cor_primaria;
+const pageBg = !empresa.cor_fundo || empresa.cor_fundo === '#f4f6f9' ? '#ebebeb' : empresa.cor_fundo;
+const textColor = !empresa.cor_texto || empresa.cor_texto === '#1c2430' ? '#333333' : empresa.cor_texto;
+
+const hex = headerBg.replace('#', '');
+const r = parseInt(hex.slice(0, 2) || 'ff', 16);
+const g = parseInt(hex.slice(2, 4) || 'e6', 16);
+const b = parseInt(hex.slice(4, 6) || '00', 16);
+const headerText = (r * 299 + g * 587 + b * 114) / 1000 > 155 ? '#2d3277' : '#ffffff';
+const iniciais = String(empresa.nome || 'L')
+  .trim()
+  .split(/\s+/)
+  .slice(0, 2)
+  .map((w) => w[0]?.toUpperCase() || '')
+  .join('');
+
+const icones = {
+  inicio:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/><path d="M9.5 20v-6h5v6"/></svg>',
+  busca:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></svg>',
+  carrinho:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 7h12l1.2 12.5H4.8L6 7Z"/><path d="M9 7V5.5a3 3 0 0 1 6 0V7"/></svg>',
+  pedidos:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2V3Z"/><path d="M9 8h6M9 12h6"/></svg>',
+  perfil:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8.5" r="3.5"/><path d="M5 20a7 7 0 0 1 14 0"/></svg>',
+};
+const abas = [
+  { id: 'inicio', rotulo: 'Início', href: base, svg: icones.inicio },
+  { id: 'busca', rotulo: 'Buscar', href: `${base}/busca`, svg: icones.busca },
+  { id: 'carrinho', rotulo: 'Carrinho', href: `${base}/carrinho`, svg: icones.carrinho },
+  { id: 'pedidos', rotulo: 'Pedidos', href: cliente ? `${base}/meus-pedidos` : `${base}/login`, svg: icones.pedidos },
+  { id: 'perfil', rotulo: cliente ? 'Perfil' : 'Entrar', href: cliente ? `${base}/meu-cadastro` : `${base}/login`, svg: icones.perfil },
+];
+---
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>{title} · {empresa.nome}</title>
+    <link rel="manifest" href={`${base}/manifest.webmanifest`} />
+    <meta name="theme-color" content={headerBg} />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content={empresa.nome} />
+    <link rel="icon" href={empresa.loja_logo || `${base}/icon.svg`} />
+    <link rel="apple-touch-icon" href={empresa.loja_logo || `${base}/icon.svg`} />
+    <DocMaskScript />
+    <style is:global define:vars={{
+      mPr: primaryColor,
+      mTop: headerBg,
+      mTopTx: headerText,
+      mBg: pageBg,
+      mTx: textColor,
+    }}>
+      * { box-sizing: border-box; }
+      html { -webkit-text-size-adjust: 100%; }
+      body {
+        margin: 0;
+        background: #111827;
+        color: var(--mTx);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Proxima Nova", sans-serif;
+        font-size: 15px;
+        line-height: 1.45;
+        -webkit-tap-highlight-color: transparent;
+      }
+      .m-shell {
+        width: 100%;
+        max-width: 480px;
+        min-height: 100dvh;
+        margin: 0 auto;
+        background: var(--mBg);
+        display: flex;
+        flex-direction: column;
+        box-shadow: 0 0 40px rgba(0, 0, 0, .25);
+        position: relative;
+      }
+      .m-header {
+        position: sticky;
+        top: 0;
+        z-index: 60;
+        background: var(--mTop);
+        color: var(--mTopTx);
+        box-shadow: 0 1px 0 rgba(0, 0, 0, .08);
+        padding-top: env(safe-area-inset-top);
+      }
+      .m-header-row {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        height: 56px;
+        padding: 0 14px;
+      }
+      .m-logo {
+        width: 34px;
+        height: 34px;
+        border-radius: 10px;
+        object-fit: cover;
+        background: rgba(255, 255, 255, .85);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: 900;
+        font-size: 14px;
+        color: #1f2937;
+        flex: none;
+        overflow: hidden;
+      }
+      .m-brand {
+        flex: 1;
+        min-width: 0;
+        font-weight: 800;
+        font-size: 16px;
+        letter-spacing: -.3px;
+        color: inherit;
+        text-decoration: none;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .m-head-btn {
+        width: 38px;
+        height: 38px;
+        border-radius: 12px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        color: inherit;
+        text-decoration: none;
+        background: rgba(255, 255, 255, .28);
+        position: relative;
+        flex: none;
+      }
+      .m-head-btn svg { width: 20px; height: 20px; }
+      .m-badge {
+        position: absolute;
+        top: -4px;
+        right: -4px;
+        min-width: 18px;
+        height: 18px;
+        padding: 0 4px;
+        border-radius: 9px;
+        background: #e11d48;
+        color: #fff;
+        font-size: 11px;
+        font-weight: 800;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        border: 2px solid var(--mTop);
+      }
+      .m-extra {
+        position: sticky;
+        top: calc(56px + env(safe-area-inset-top));
+        z-index: 55;
+        background: var(--mTop);
+      }
+      .m-main {
+        flex: 1;
+        padding: 12px 12px 28px;
+      }
+      .m-nav {
+        position: sticky;
+        bottom: 0;
+        z-index: 60;
+        display: grid;
+        grid-template-columns: repeat(5, 1fr);
+        background: #fff;
+        border-top: 1px solid #e5e7eb;
+        padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
+        box-shadow: 0 -4px 16px rgba(0, 0, 0, .06);
+      }
+      .m-tab {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 3px;
+        min-height: 50px;
+        color: #6b7280;
+        text-decoration: none;
+        font-size: 10px;
+        font-weight: 600;
+        position: relative;
+        border-radius: 10px;
+      }
+      .m-tab svg { width: 22px; height: 22px; }
+      .m-tab.ativo { color: var(--mPr); }
+      .m-tab .m-badge { top: 2px; right: calc(50% - 20px); border-color: #fff; }
+      .m-card {
+        background: #fff;
+        border-radius: 16px;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, .06);
+        border: 1px solid rgba(0, 0, 0, .04);
+      }
+      .m-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        min-height: 44px;
+        padding: 10px 16px;
+        border: 0;
+        border-radius: 12px;
+        background: var(--mPr);
+        color: #fff;
+        font-size: 15px;
+        font-weight: 700;
+        cursor: pointer;
+        text-decoration: none;
+      }
+      .m-btn:disabled { opacity: .55; cursor: not-allowed; }
+      .m-btn-ghost {
+        background: #f3f4f6;
+        color: #374151;
+      }
+      .m-btn-outline {
+        background: #fff;
+        color: var(--mPr);
+        border: 1px solid var(--mPr);
+      }
+      .m-field {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        font-size: 13px;
+        font-weight: 600;
+        color: #374151;
+      }
+      .m-input, .m-select, .m-textarea {
+        width: 100%;
+        min-height: 44px;
+        padding: 10px 12px;
+        border: 1px solid #d1d5db;
+        border-radius: 11px;
+        background: #fff;
+        color: #111827;
+        font: inherit;
+        font-size: 15px;
+        outline: none;
+      }
+      .m-textarea { min-height: 78px; resize: vertical; }
+      .m-input:focus, .m-select:focus, .m-textarea:focus {
+        border-color: var(--mPr);
+        box-shadow: 0 0 0 3px color-mix(in srgb, var(--mPr) 18%, transparent);
+      }
+      .m-alert {
+        border-radius: 12px;
+        padding: 10px 12px;
+        font-size: 13px;
+        margin-bottom: 10px;
+      }
+      .m-alert-ok { background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }
+      .m-alert-err { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; }
+      .m-muted { color: #6b7280; }
+      .m-sheet-bg {
+        position: fixed;
+        inset: 0;
+        z-index: 90;
+        background: rgba(15, 23, 42, .55);
+        display: none;
+        align-items: flex-end;
+        justify-content: center;
+      }
+      .m-sheet-bg.aberto { display: flex; }
+      .m-sheet {
+        width: 100%;
+        max-width: 480px;
+        max-height: 88dvh;
+        overflow: auto;
+        background: #fff;
+        border-radius: 22px 22px 0 0;
+        padding: 8px 16px calc(20px + env(safe-area-inset-bottom));
+        box-shadow: 0 -10px 30px rgba(0, 0, 0, .2);
+      }
+      .m-sheet-bar {
+        width: 42px;
+        height: 4px;
+        border-radius: 3px;
+        background: #d1d5db;
+        margin: 2px auto 14px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="m-shell">
+      <header class="m-header">
+        <div class="m-header-row">
+          <a href={base} class="m-logo" aria-label={empresa.nome}>
+            {empresa.loja_logo
+              ? <img src={empresa.loja_logo} alt="" style="width:100%;height:100%;object-fit:cover" />
+              : iniciais}
+          </a>
+          <a href={base} class="m-brand">{empresa.nome}</a>
+          <a href={`${base}/busca`} class="m-head-btn" aria-label="Buscar" set:html={icones.busca} />
+          <a href={`${base}/carrinho`} class="m-head-btn" aria-label="Carrinho">
+            <span set:html={icones.carrinho} />
+            {qtdCarrinho > 0 && <span class="m-badge">{qtdCarrinho > 99 ? '99+' : qtdCarrinho}</span>}
+          </a>
+        </div>
+        <slot name="extra" />
+      </header>
+
+      <main class="m-main">
+        <slot />
+      </main>
+
+      {!bare && (
+        <nav class="m-nav" aria-label="Navegação principal">
+          {abas.map((aba) => (
+            <a
+              href={aba.href}
+              class:list={['m-tab', { ativo: abaAtiva === aba.id }]}
+              aria-current={abaAtiva === aba.id ? 'page' : undefined}
+            >
+              <span set:html={aba.svg} />
+              <span>{aba.rotulo}</span>
+              {aba.id === 'carrinho' && qtdCarrinho > 0 && (
+                <span class="m-badge">{qtdCarrinho > 99 ? '99+' : qtdCarrinho}</span>
+              )}
+            </a>
+          ))}
+        </nav>
+      )}
+    </div>
+    <slot name="sheet" />
+  </body>
+</html>

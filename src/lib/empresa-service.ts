@@ -3627,3 +3627,146 @@ export async function listarMapaFotosProdutos(
 
   return mapa;
 }
+
+export const PARAMETROS_LOJA_CATALOGO = [
+  {
+    chave: 'identidade',
+    icone: '🏪',
+    titulo: 'Identidade, Logomarca e Tempo de Queda do Login',
+    descricao: 'Nome público da loja, logo, imagem de topo, URL da loja e tempo máximo de inatividade da sessão.',
+  },
+  {
+    chave: 'agenda',
+    icone: '📅',
+    titulo: 'Agenda de Serviços na Loja Virtual',
+    descricao: 'Ativação da agenda, horários de atendimento, dias abertos, feriados e campos personalizados.',
+  },
+  {
+    chave: 'frete',
+    icone: '🚚',
+    titulo: 'Cálculo de Frete na Loja (Correios, CEP Certo ou Sem Entrega)',
+    descricao: 'Provedor de frete, CEP de origem, exibição de frete na vitrine e modo somente retirada.',
+  },
+  {
+    chave: 'pix_nubank',
+    icone: '💠',
+    titulo: 'Pagamento por PIX e Link de Cobrança Nubank / NuPay',
+    descricao: 'PIX Copia e Cola (QR Code), link de cobrança Nubank e credenciais NuPay.',
+  },
+  {
+    chave: 'infinitepay',
+    icone: '💚',
+    titulo: 'Pagamento InfinitePay (Checkout Integrado — Cartão e Pix)',
+    descricao: 'Checkout integrado com InfiniteTag ($handle) e confirmação automática via API/webhook.',
+  },
+  {
+    chave: 'email',
+    icone: '✉️',
+    titulo: 'Notificações de E-mail para Clientes (Resend / Webhook)',
+    descricao: 'Envio automático de e-mails de pedidos, agendamentos e recuperação de senha.',
+  },
+  {
+    chave: 'instagram',
+    icone: '📸',
+    titulo: 'Integração com Instagram (Carrossel de Ofertas)',
+    descricao: 'Sincronização via Instagram Graph API e fotos misturadas aleatoriamente no carrossel.',
+  },
+  {
+    chave: 'certificado',
+    icone: '🔐',
+    titulo: 'Certificado Digital ICP-Brasil A1 (NF-e e NFS-e)',
+    descricao: 'Upload de certificado e-CNPJ A1 (.pfx/.p12) ou PEM/chave privada para assinatura fiscal.',
+  },
+  {
+    chave: 'nfse',
+    icone: '🏛️',
+    titulo: 'Emissão de NFS-e — Prefeitura de Belo Horizonte',
+    descricao: 'Configuração BHISS Digital (ABRASF 1.00), Inscrição Municipal, alíquota ISS, RPS e transmissão.',
+  },
+  {
+    chave: 'nfe',
+    icone: '🧾',
+    titulo: 'Nota Fiscal Eletrônica de Produtos (NF-e 4.00 · SEFAZ)',
+    descricao: 'Emissão de NF-e modelo 55 (homologação/produção), endereço fiscal, CFOP, NCM e transmissão.',
+  },
+  {
+    chave: 'cores',
+    icone: '🎨',
+    titulo: 'Cores da Loja',
+    descricao: 'Personalização de cor primária, cabeçalho, textos, fundo e cores do rodapé.',
+  },
+  {
+    chave: 'rodape',
+    icone: '📍',
+    titulo: 'Rodapé Personalizável da Loja (Contato, Suporte e Endereço)',
+    descricao: 'Textos institucionais, telefone, WhatsApp, e-mail, horário, endereço e redes sociais.',
+  },
+  {
+    chave: 'preview',
+    icone: '👁️',
+    titulo: 'Pré-visualização ao vivo',
+    descricao: 'Cartão de pré-visualização instantânea das cores e cabeçalho da loja.',
+  },
+] as const;
+
+export type ParametroLojaChave = (typeof PARAMETROS_LOJA_CATALOGO)[number]['chave'];
+export type ParametrosLojaLiberados = Record<ParametroLojaChave, boolean>;
+
+export function parametrosLojaTodosLiberados(): ParametrosLojaLiberados {
+  const out = {} as ParametrosLojaLiberados;
+  for (const item of PARAMETROS_LOJA_CATALOGO) {
+    out[item.chave] = true;
+  }
+  return out;
+}
+
+export function normalizarParametrosLojaLiberados(raw: unknown): ParametrosLojaLiberados {
+  const base = parametrosLojaTodosLiberados();
+  if (!raw || typeof raw !== 'object') return base;
+  const obj = raw as Record<string, unknown>;
+  for (const item of PARAMETROS_LOJA_CATALOGO) {
+    if (Object.prototype.hasOwnProperty.call(obj, item.chave)) {
+      base[item.chave] = Boolean(obj[item.chave]);
+    }
+  }
+  return base;
+}
+
+export async function obterParametrosLiberadosEmpresa(
+  database: D1Like,
+  empresaId: number,
+): Promise<ParametrosLojaLiberados> {
+  try {
+    const row = await database
+      .prepare('SELECT parametros_json FROM empresa_parametros_liberados WHERE empresa_id = ?')
+      .bind(empresaId)
+      .first<{ parametros_json: string }>();
+    if (!row?.parametros_json) return parametrosLojaTodosLiberados();
+    return normalizarParametrosLojaLiberados(JSON.parse(row.parametros_json));
+  } catch {
+    return parametrosLojaTodosLiberados();
+  }
+}
+
+export async function salvarParametrosLiberadosEmpresa(
+  database: D1Like,
+  empresaId: number,
+  liberados: Partial<Record<ParametroLojaChave, boolean>>,
+): Promise<ParametrosLojaLiberados> {
+  const finalMap = {} as ParametrosLojaLiberados;
+  for (const item of PARAMETROS_LOJA_CATALOGO) {
+    finalMap[item.chave] = Boolean(liberados[item.chave]);
+  }
+  const jsonStr = JSON.stringify(finalMap);
+  await database
+    .prepare(
+      `INSERT INTO empresa_parametros_liberados (empresa_id, parametros_json, atualizado_em)
+       VALUES (?, ?, datetime('now'))
+       ON CONFLICT(empresa_id) DO UPDATE
+          SET parametros_json = excluded.parametros_json,
+              atualizado_em = datetime('now')`,
+    )
+    .bind(empresaId, jsonStr)
+    .run();
+  return finalMap;
+}

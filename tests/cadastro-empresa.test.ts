@@ -54,6 +54,9 @@ import {
   salvarFotosProduto,
   listarFotosProduto,
   listarMapaFotosProdutos,
+  PARAMETROS_LOJA_CATALOGO,
+  obterParametrosLiberadosEmpresa,
+  salvarParametrosLiberadosEmpresa,
   IDLE_TIMEOUT_SEC,
   IDLE_TIMEOUT_MS,
 } from '../src/lib/empresa-service.ts';
@@ -2539,5 +2542,62 @@ describe('Cadastro de Empresa com Usuário (Banco Temporário Isolado)', () => {
       .bind(p1!.id)
       .first<{ foto: string | null }>();
     assert.equal(rowP1Vazio?.foto, null);
+  });
+
+  test('Administração (Mestre): controla liberação de parâmetros por empresa com isolamento e padrão liberado', async () => {
+    const e1 = await registrarEmpresaComUsuario(ctx.d1, {
+      codigo: 'empadm1',
+      razao: 'EMPRESA ADM 1 LTDA',
+      nome: 'Admin 1',
+      login: 'adm1',
+      senha: 'SenhaForte123!',
+    });
+    const e2 = await registrarEmpresaComUsuario(ctx.d1, {
+      codigo: 'empadm2',
+      razao: 'EMPRESA ADM 2 LTDA',
+      nome: 'Admin 2',
+      login: 'adm2',
+      senha: 'SenhaForte123!',
+    });
+    assert.equal(e1.ok, true);
+    assert.equal(e2.ok, true);
+    assert.equal(PARAMETROS_LOJA_CATALOGO.length, 13);
+
+    // Padrão inicial: todos liberados
+    const padrao1 = await obterParametrosLiberadosEmpresa(ctx.d1, e1.empresaId!);
+    for (const item of PARAMETROS_LOJA_CATALOGO) {
+      assert.equal(padrao1[item.chave], true);
+    }
+
+    // Mestre libera apenas identidade, cores e rodape para empresa 1
+    await salvarParametrosLiberadosEmpresa(ctx.d1, e1.empresaId!, {
+      identidade: true,
+      cores: true,
+      rodape: true,
+    });
+
+    const depois1 = await obterParametrosLiberadosEmpresa(ctx.d1, e1.empresaId!);
+    assert.equal(depois1.identidade, true);
+    assert.equal(depois1.cores, true);
+    assert.equal(depois1.rodape, true);
+    assert.equal(depois1.agenda, false);
+    assert.equal(depois1.frete, false);
+    assert.equal(depois1.nfe, false);
+    assert.equal(depois1.nfse, false);
+    assert.equal(depois1.infinitepay, false);
+
+    // Empresa 2 continua isolada com todos liberados
+    const depois2 = await obterParametrosLiberadosEmpresa(ctx.d1, e2.empresaId!);
+    assert.equal(depois2.agenda, true);
+    assert.equal(depois2.nfe, true);
+
+    // Mestre volta a liberar agenda na empresa 1
+    await salvarParametrosLiberadosEmpresa(ctx.d1, e1.empresaId!, {
+      ...depois1,
+      agenda: true,
+    });
+    const reativado1 = await obterParametrosLiberadosEmpresa(ctx.d1, e1.empresaId!);
+    assert.equal(reativado1.agenda, true);
+    assert.equal(reativado1.nfe, false);
   });
 });

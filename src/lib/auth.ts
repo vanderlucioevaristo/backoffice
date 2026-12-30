@@ -7,6 +7,7 @@ import {
   criarSessaoClienteLoja,
   validarERenovarSessaoClienteLoja,
   garantirUsuarioMestreTodasEmpresas,
+  obterParametrosLiberadosEmpresa,
 } from './empresa-service';
 
 export { IDLE_TIMEOUT_SEC, IDLE_TIMEOUT_MS };
@@ -375,6 +376,11 @@ export async function ensureSchema(): Promise<void> {
         criado_em TEXT NOT NULL DEFAULT (datetime('now'))
       )`,
       `CREATE INDEX IF NOT EXISTS idx_produtos_fotos_prod ON produtos_fotos (empresa_id, produto_id, principal DESC, ordem ASC, id ASC)`,
+      `CREATE TABLE IF NOT EXISTS empresa_parametros_liberados (
+        empresa_id INTEGER PRIMARY KEY REFERENCES empresas(id) ON DELETE CASCADE,
+        parametros_json TEXT NOT NULL,
+        atualizado_em TEXT NOT NULL DEFAULT (datetime('now'))
+      )`,
       `CREATE TABLE IF NOT EXISTS nfse_emissoes (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         empresa_id INTEGER NOT NULL REFERENCES empresas(id) ON DELETE CASCADE,
@@ -918,5 +924,21 @@ export async function getLojaEmpresa(codigo: string): Promise<LojaEmpresa | null
     )
     .bind(codigo.toLowerCase())
     .first<LojaEmpresa>();
-  return row ?? null;
+  if (!row) return null;
+
+  // Aplica bloqueios de módulos definidos pelo usuário Mestre na Administração (preservando os dados no banco)
+  const liberados = await obterParametrosLiberadosEmpresa(db(), row.id);
+  if (!liberados.agenda) row.agenda_ativa = 0;
+  if (!liberados.instagram) row.instagram_carrossel_ativo = 0;
+  if (!liberados.pix_nubank) {
+    row.nubank_pix_ativo = 0;
+    row.nubank_link_ativo = 0;
+  }
+  if (!liberados.infinitepay) row.infinitepay_ativo = 0;
+  if (!liberados.frete) {
+    row.frete_provedor = 'SEM_ENTREGA';
+    row.mostrar_frete_vitrine = 0;
+  }
+
+  return row;
 }

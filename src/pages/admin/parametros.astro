@@ -1,0 +1,212 @@
+---
+import Layout from '../../layouts/Layout.astro';
+import { db } from '../../lib/auth';
+import {
+  MASTER_USER_LOGIN,
+  obterParametrosLiberadosEmpresa,
+  PARAMETROS_LOJA_CATALOGO,
+  salvarParametrosLiberadosEmpresa,
+  type ParametroLojaChave,
+} from '../../lib/empresa-service';
+
+const u = Astro.locals.user!;
+if (u.login !== MASTER_USER_LOGIN) {
+  return Astro.redirect('/?erro=permissao');
+}
+
+const { results: empresas } = await db()
+  .prepare('SELECT id, codigo, razao_social, nome_fantasia, ativa FROM empresas ORDER BY id ASC')
+  .all<{
+    id: number;
+    codigo: string;
+    razao_social: string;
+    nome_fantasia: string | null;
+    ativa: number;
+  }>();
+
+const sp = Astro.url.searchParams;
+const empParamId = Number(sp.get('empresa_id')) || u.empresaId;
+const empresaSelecionada =
+  empresas.find((e) => e.id === empParamId) ??
+  empresas.find((e) => e.id === u.empresaId) ??
+  empresas[0];
+
+if (!empresaSelecionada) {
+  return Astro.redirect('/');
+}
+
+let okMsg = sp.get('ok') === '1' ? 'Liberação de parâmetros atualizada com sucesso!' : '';
+
+if (Astro.request.method === 'POST') {
+  const f = await Astro.request.formData();
+  const alvoId = Number(f.get('empresa_id')) || empresaSelecionada.id;
+  const alvoValido = empresas.find((e) => e.id === alvoId);
+
+  if (alvoValido) {
+    const mapa: Partial<Record<ParametroLojaChave, boolean>> = {};
+    for (const item of PARAMETROS_LOJA_CATALOGO) {
+      mapa[item.chave] = f.get(`param_${item.chave}`) === '1';
+    }
+    await salvarParametrosLiberadosEmpresa(db(), alvoValido.id, mapa);
+    return Astro.redirect(`/admin/parametros?empresa_id=${alvoValido.id}&ok=1`);
+  }
+}
+
+const liberados = await obterParametrosLiberadosEmpresa(db(), empresaSelecionada.id);
+const qtdLiberados = PARAMETROS_LOJA_CATALOGO.filter((p) => liberados[p.chave]).length;
+---
+<Layout title="Administração · Parâmetros da Loja" active="admin-parametros">
+  <div class="row" style="margin-bottom:14px;gap:10px;flex-wrap:wrap">
+    <div>
+      <h1 style="margin:0 0 2px">🛡️ Administração · Liberação de Parâmetros da Loja</h1>
+      <span class="muted" style="font-size:13px">
+        Acesso exclusivo do usuário <strong>Mestre</strong>. Marque quais parâmetros ficarão disponíveis nas configurações e no funcionamento da loja selecionada.
+      </span>
+    </div>
+    <span class="spacer"></span>
+    <span class="tag ok" style="background:#dbeafe;color:#1e40af;font-weight:700">
+      {qtdLiberados} de {PARAMETROS_LOJA_CATALOGO.length} liberado(s)
+    </span>
+  </div>
+
+  {okMsg && <div class="msg ok">✅ {okMsg}</div>}
+
+  <div class="card" style="border-left:4px solid #1e40af">
+    <form method="get" class="row" style="gap:10px;flex-wrap:wrap;align-items:flex-end">
+      <div style="flex:1;min-width:260px">
+        <label for="sel-empresa-admin">Empresa gerenciada</label>
+        <select id="sel-empresa-admin" name="empresa_id" onchange="this.form.submit()">
+          {empresas.map((e) => (
+            <option value={e.id} selected={e.id === empresaSelecionada.id}>
+              {e.nome_fantasia || e.razao_social} ({e.codigo}){e.id === u.empresaId ? ' — Empresa atual' : ''}{e.ativa === 0 ? ' [Inativa]' : ''}
+            </option>
+          ))}
+        </select>
+      </div>
+      <button type="submit" class="btn sec">Carregar</button>
+      {empresaSelecionada.id === u.empresaId && (
+        <a class="btn sec" href="/loja-config">Abrir Minha Loja →</a>
+      )}
+    </form>
+  </div>
+
+  <form method="post" id="form-admin-params" class="card">
+    <input type="hidden" name="empresa_id" value={empresaSelecionada.id} />
+
+    <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:12px;gap:8px;flex-wrap:wrap">
+      <h2 style="margin:0">
+        Parâmetros de <strong>{empresaSelecionada.nome_fantasia || empresaSelecionada.razao_social}</strong>
+        <code style="font-size:13px;margin-left:6px">{empresaSelecionada.codigo}</code>
+      </h2>
+      <div class="row" style="gap:6px;margin:0">
+        <button type="button" class="btn sec sm" id="btn-marcar-todos">☑️ Marcar todos</button>
+        <button type="button" class="btn sec sm" id="btn-desmarcar-todos">☐ Desmarcar todos</button>
+      </div>
+    </div>
+
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:120px;text-align:center">Disponível na loja</th>
+            <th>Parâmetro</th>
+            <th>Descrição do módulo</th>
+            <th style="width:120px;text-align:center">Situação</th>
+          </tr>
+        </thead>
+        <tbody>
+          {PARAMETROS_LOJA_CATALOGO.map((item) => {
+            const ativo = !!liberados[item.chave];
+            return (
+              <tr class="param-row" style={ativo ? '' : 'background:#f8fafc;opacity:0.82'}>
+                <td style="text-align:center">
+                  <label style="display:inline-flex;align-items:center;justify-content:center;cursor:pointer;padding:4px 8px">
+                    <input
+                      type="checkbox"
+                      class="chk-param-loja"
+                      name={`param_${item.chave}`}
+                      value="1"
+                      checked={ativo}
+                      style="width:18px;height:18px;cursor:pointer"
+                    />
+                  </label>
+                </td>
+                <td>
+                  <strong style="font-size:14px">
+                    {item.icone} {item.titulo}
+                  </strong>
+                </td>
+                <td class="muted" style="font-size:13px">{item.descricao}</td>
+                <td style="text-align:center">
+                  <span
+                    class={`tag param-status-tag ${ativo ? 'ok' : 'off'}`}
+                    style={
+                      ativo
+                        ? 'background:#dcfce7;color:#166534;font-weight:700'
+                        : 'background:#fee2e2;color:#991b1b;font-weight:700'
+                    }
+                  >
+                    {ativo ? 'Liberado' : 'Bloqueado'}
+                  </span>
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+
+    <p class="muted" style="font-size:12.5px;margin:12px 0">
+      💡 Quando um parâmetro é desmarcado, ele deixa de aparecer em <strong>Configuração → Minha Loja</strong> e o módulo correspondente fica inativo na loja — mas os dados previamente preenchidos permanecem preservados caso você libere o parâmetro novamente no futuro.
+    </p>
+
+    <div class="row" style="gap:10px">
+      <button type="submit">💾 Salvar liberação de parâmetros</button>
+    </div>
+  </form>
+</Layout>
+
+<script is:inline>
+  (function () {
+    const chks = Array.from(document.querySelectorAll('.chk-param-loja'));
+
+    function atualizarLinha(chk) {
+      const tr = chk.closest('tr');
+      if (!tr) return;
+      const tag = tr.querySelector('.param-status-tag');
+      if (chk.checked) {
+        tr.style.background = '';
+        tr.style.opacity = '';
+        if (tag) {
+          tag.textContent = 'Liberado';
+          tag.style.background = '#dcfce7';
+          tag.style.color = '#166534';
+        }
+      } else {
+        tr.style.background = '#f8fafc';
+        tr.style.opacity = '0.82';
+        if (tag) {
+          tag.textContent = 'Bloqueado';
+          tag.style.background = '#fee2e2';
+          tag.style.color = '#991b1b';
+        }
+      }
+    }
+
+    chks.forEach((chk) => chk.addEventListener('change', () => atualizarLinha(chk)));
+
+    document.getElementById('btn-marcar-todos')?.addEventListener('click', () => {
+      chks.forEach((chk) => {
+        chk.checked = true;
+        atualizarLinha(chk);
+      });
+    });
+
+    document.getElementById('btn-desmarcar-todos')?.addEventListener('click', () => {
+      chks.forEach((chk) => {
+        chk.checked = false;
+        atualizarLinha(chk);
+      });
+    });
+  })();
+</script>

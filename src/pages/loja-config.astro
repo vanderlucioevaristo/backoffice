@@ -5,7 +5,9 @@ import { enviarEmailTesteConfiguracao } from '../lib/email';
 import {
   AGENDA_CAMPOS_PADRAO,
   DIAS_SEMANA_LABELS,
+  MASTER_USER_LOGIN,
   normalizarHandleInfinitePay,
+  obterParametrosLiberadosEmpresa,
   parseAgendaCamposConfig,
   sincronizarFotosInstagramEmpresa,
   validarUrlExternaSegura,
@@ -138,154 +140,253 @@ emp = {
   nfe_api_token: nfeCfgRow?.nfe_api_token ?? '',
 };
 
+const liberados = await obterParametrosLiberadosEmpresa(db(), u.empresaId);
+const algumParametroLiberado = Object.values(liberados).some(Boolean);
+const ehMestre = u.login === MASTER_USER_LOGIN;
+
 if (Astro.request.method === 'POST') {
   const f = await Astro.request.formData();
-  const lojaNome = str(f, 'loja_nome', 120);
-  const corPrimaria = validColor(str(f, 'cor_primaria', 10), '#2563eb');
-  const corSecundaria = validColor(str(f, 'cor_secundaria', 10), '#111827');
-  const corFundo = validColor(str(f, 'cor_fundo', 10), '#f4f6f9');
-  const corTexto = validColor(str(f, 'cor_texto', 10), '#1c2430');
-  const corTextoCategoriasTopo = validColor(str(f, 'cor_texto_categorias_topo', 10), '#ffffff');
-  let lojaLogo = str(f, 'loja_logo', 300_000); // aceita URL ou Data-URL (base64)
-  if (f.get('remover_logo')) lojaLogo = '';
-  let lojaTopoImagem = str(f, 'loja_topo_imagem', 600_000); // aceita URL ou Data-URL (base64)
-  if (f.get('remover_topo_imagem')) lojaTopoImagem = '';
+  // Para qualquer parâmetro NÃO liberado pela Administração (Mestre), preserva integralmente o valor já gravado no banco
+  const lojaNome = liberados.identidade ? str(f, 'loja_nome', 120) : String(emp.loja_nome ?? '');
+  const corPrimaria = liberados.cores
+    ? validColor(str(f, 'cor_primaria', 10), '#2563eb')
+    : String(emp.cor_primaria || '#2563eb');
+  const corSecundaria = liberados.cores
+    ? validColor(str(f, 'cor_secundaria', 10), '#111827')
+    : String(emp.cor_secundaria || '#111827');
+  const corFundo = liberados.cores
+    ? validColor(str(f, 'cor_fundo', 10), '#f4f6f9')
+    : String(emp.cor_fundo || '#f4f6f9');
+  const corTexto = liberados.cores
+    ? validColor(str(f, 'cor_texto', 10), '#1c2430')
+    : String(emp.cor_texto || '#1c2430');
+  const corTextoCategoriasTopo = liberados.cores
+    ? validColor(str(f, 'cor_texto_categorias_topo', 10), '#ffffff')
+    : String(emp.cor_texto_categorias_topo || '#ffffff');
+  let lojaLogo = liberados.identidade ? str(f, 'loja_logo', 300_000) : String(emp.loja_logo ?? '');
+  if (liberados.identidade && f.get('remover_logo')) lojaLogo = '';
+  let lojaTopoImagem = liberados.identidade ? str(f, 'loja_topo_imagem', 600_000) : String(emp.loja_topo_imagem ?? '');
+  if (liberados.identidade && f.get('remover_topo_imagem')) lojaTopoImagem = '';
 
-  const rodapeSobre = str(f, 'rodape_sobre', 600);
-  const rodapeTelefone = str(f, 'rodape_telefone', 60);
-  const rodapeWhatsapp = str(f, 'rodape_whatsapp', 60);
-  const rodapeEmail = str(f, 'rodape_email', 120);
-  const rodapeHorario = str(f, 'rodape_horario', 120);
-  const rodapeEndereco = str(f, 'rodape_endereco', 400);
-  const rodapeSuporte = str(f, 'rodape_suporte', 600);
-  const rodapeInstagram = str(f, 'rodape_instagram', 160);
-  const rodapeFacebook = str(f, 'rodape_facebook', 160);
-  const rodapeCopyright = str(f, 'rodape_copyright', 240);
-  const rodapeCorFundo = validColor(str(f, 'rodape_cor_fundo', 10), '#ffffff');
-  const rodapeCorTexto = validColor(str(f, 'rodape_cor_texto', 10), '#333333');
-  const agendaAtiva = f.get('agenda_ativa') ? 1 : 0;
-  const agendaMenuTexto = str(f, 'agenda_menu_texto', 60) || 'Agenda';
-  const agendaInicio = /^\d{2}:\d{2}$/.test(str(f, 'agenda_inicio', 10)) ? str(f, 'agenda_inicio', 10) : '08:00';
-  const agendaFim = /^\d{2}:\d{2}$/.test(str(f, 'agenda_fim', 10)) ? str(f, 'agenda_fim', 10) : '18:00';
-  const agendaIntervaloMin = Math.max(10, Math.min(120, Number(f.get('agenda_intervalo_min')) || 30));
+  const rodapeSobre = liberados.rodape ? str(f, 'rodape_sobre', 600) : String(emp.rodape_sobre ?? '');
+  const rodapeTelefone = liberados.rodape ? str(f, 'rodape_telefone', 60) : String(emp.rodape_telefone ?? '');
+  const rodapeWhatsapp = liberados.rodape ? str(f, 'rodape_whatsapp', 60) : String(emp.rodape_whatsapp ?? '');
+  const rodapeEmail = liberados.rodape ? str(f, 'rodape_email', 120) : String(emp.rodape_email ?? '');
+  const rodapeHorario = liberados.rodape ? str(f, 'rodape_horario', 120) : String(emp.rodape_horario ?? '');
+  const rodapeEndereco = liberados.rodape ? str(f, 'rodape_endereco', 400) : String(emp.rodape_endereco ?? '');
+  const rodapeSuporte = liberados.rodape ? str(f, 'rodape_suporte', 600) : String(emp.rodape_suporte ?? '');
+  const rodapeInstagram = liberados.rodape ? str(f, 'rodape_instagram', 160) : String(emp.rodape_instagram ?? '');
+  const rodapeFacebook = liberados.rodape ? str(f, 'rodape_facebook', 160) : String(emp.rodape_facebook ?? '');
+  const rodapeCopyright = liberados.rodape ? str(f, 'rodape_copyright', 240) : String(emp.rodape_copyright ?? '');
+  const rodapeCorFundo = liberados.rodape
+    ? validColor(str(f, 'rodape_cor_fundo', 10), '#ffffff')
+    : String(emp.rodape_cor_fundo || '#ffffff');
+  const rodapeCorTexto = liberados.rodape
+    ? validColor(str(f, 'rodape_cor_texto', 10), '#333333')
+    : String(emp.rodape_cor_texto || '#333333');
+  const agendaAtiva = liberados.agenda ? (f.get('agenda_ativa') ? 1 : 0) : Number(emp.agenda_ativa ?? 0);
+  const agendaMenuTexto = liberados.agenda
+    ? str(f, 'agenda_menu_texto', 60) || 'Agenda'
+    : String(emp.agenda_menu_texto || 'Agenda');
+  const agendaInicio = liberados.agenda
+    ? (/^\d{2}:\d{2}$/.test(str(f, 'agenda_inicio', 10)) ? str(f, 'agenda_inicio', 10) : '08:00')
+    : String(emp.agenda_inicio || '08:00');
+  const agendaFim = liberados.agenda
+    ? (/^\d{2}:\d{2}$/.test(str(f, 'agenda_fim', 10)) ? str(f, 'agenda_fim', 10) : '18:00')
+    : String(emp.agenda_fim || '18:00');
+  const agendaIntervaloMin = liberados.agenda
+    ? Math.max(10, Math.min(120, Number(f.get('agenda_intervalo_min')) || 30))
+    : Number(emp.agenda_intervalo_min ?? 30);
   const diasMarcados = f
     .getAll('agenda_dias_semana')
     .map((v) => String(v).trim())
     .filter((v) => /^[0-6]$/.test(v));
-  const agendaDiasSemana = diasMarcados.join(',');
-  const agendaDatasFechadas = str(f, 'agenda_datas_fechadas', 1000);
+  const agendaDiasSemana = liberados.agenda ? diasMarcados.join(',') : String(emp.agenda_dias_semana ?? '1,2,3,4,5');
+  const agendaDatasFechadas = liberados.agenda
+    ? str(f, 'agenda_datas_fechadas', 1000)
+    : String(emp.agenda_datas_fechadas ?? '');
   const agendaCamposArray = AGENDA_CAMPOS_PADRAO.map((def) => {
     const ativo = f.get(`agenda_campo_ativo_${def.id}`) === '1';
     const label = str(f, `agenda_campo_label_${def.id}`, 80) || def.label;
     return { id: def.id, ativo, label };
   });
-  const agendaCamposConfig = JSON.stringify(agendaCamposArray);
-  const cepOrigem = onlyDigits(str(f, 'cep_origem', 12)) || '01001000';
+  const agendaCamposConfig = liberados.agenda
+    ? JSON.stringify(agendaCamposArray)
+    : String(emp.agenda_campos_config ?? JSON.stringify(AGENDA_CAMPOS_PADRAO));
+  const cepOrigem = liberados.frete
+    ? onlyDigits(str(f, 'cep_origem', 12)) || '01001000'
+    : String(emp.cep_origem || '01001000');
   const rawFreteProvedor = String(f.get('frete_provedor') ?? 'CORREIOS');
-  const freteProvedor =
-    rawFreteProvedor === 'CEPCERTO'
+  const freteProvedor = liberados.frete
+    ? rawFreteProvedor === 'CEPCERTO'
       ? 'CEPCERTO'
       : rawFreteProvedor === 'SEM_ENTREGA'
         ? 'SEM_ENTREGA'
-        : 'CORREIOS';
-  const cepcertoPublicKey =
-    str(f, 'cepcerto_public_key', 160) || 'pk_live_98e56b325596efba0c511533a46f05a3ceae960d091bc459';
-  const tempoSessaoMinutos = Math.max(1, Math.min(1440, Math.round(Number(f.get('tempo_sessao_minutos')) || 10)));
+        : 'CORREIOS'
+    : String(emp.frete_provedor || 'CORREIOS');
+  const cepcertoPublicKey = liberados.frete
+    ? str(f, 'cepcerto_public_key', 160) || 'pk_live_98e56b325596efba0c511533a46f05a3ceae960d091bc459'
+    : String(emp.cepcerto_public_key || 'pk_live_98e56b325596efba0c511533a46f05a3ceae960d091bc459');
+  const tempoSessaoMinutos = liberados.identidade
+    ? Math.max(1, Math.min(1440, Math.round(Number(f.get('tempo_sessao_minutos')) || 10)))
+    : Number(emp.tempo_sessao_minutos ?? 10);
   // Se o CEP Certo ou Sem Entrega estiver habilitado, desabilita automaticamente o frete na apresentação do produto na vitrine
-  const mostrarFreteVitrine =
-    freteProvedor === 'CEPCERTO' || freteProvedor === 'SEM_ENTREGA'
+  const mostrarFreteVitrine = liberados.frete
+    ? freteProvedor === 'CEPCERTO' || freteProvedor === 'SEM_ENTREGA'
       ? 0
       : f.get('mostrar_frete_vitrine')
         ? 1
-        : 0;
-  const nubankPixAtivo = f.get('nubank_pix_ativo') ? 1 : 0;
-  const nubankLinkAtivo = f.get('nubank_link_ativo') ? 1 : 0;
-  const pixInstituicao = str(f, 'pix_instituicao', 60) || 'Nubank';
-  const nubankChavePix = str(f, 'nubank_chave_pix', 140).replace(/\s+/g, '');
-  const nubankCidadePix = str(f, 'nubank_cidade_pix', 30) || 'SAO PAULO';
-  const nubankLinkPadrao = str(f, 'nubank_link_padrao', 400);
-  const nupayMerchantKey = str(f, 'nupay_merchant_key', 160);
-  const nupayMerchantToken = str(f, 'nupay_merchant_token', 240);
-  const infinitepayAtivo = f.get('infinitepay_ativo') ? 1 : 0;
-  const infinitepayHandle = normalizarHandleInfinitePay(str(f, 'infinitepay_handle', 80));
-  const infinitepayApiKey = str(f, 'infinitepay_api_key', 240);
-  const emailNotificacoesAtivo = f.get('email_notificacoes_ativo') ? 1 : 0;
-  const resendApiKey = str(f, 'resend_api_key', 240);
-  const emailRemetente = str(f, 'email_remetente', 140) || 'onboarding@resend.dev';
-  const emailWebhookUrl = str(f, 'email_webhook_url', 400);
-  const instagramCarrosselAtivo = f.get('instagram_carrossel_ativo') ? 1 : 0;
-  const instagramPerfil = str(f, 'instagram_perfil', 160);
-  const instagramAccessToken = str(f, 'instagram_access_token', 500);
-  const instagramCarrosselLimite = Math.max(
-    1,
-    Math.min(20, Math.round(Number(f.get('instagram_carrossel_limite')) || 6)),
-  );
-  const nfseBhAtivo = f.get('nfse_bh_ativo') ? 1 : 0;
-  const nfseBhAmbiente = f.get('nfse_bh_ambiente') === 'PRODUCAO' ? 'PRODUCAO' : 'HOMOLOGACAO';
+        : 0
+    : Number(emp.mostrar_frete_vitrine ?? 1);
+  const nubankPixAtivo = liberados.pix_nubank ? (f.get('nubank_pix_ativo') ? 1 : 0) : Number(emp.nubank_pix_ativo ?? 1);
+  const nubankLinkAtivo = liberados.pix_nubank ? (f.get('nubank_link_ativo') ? 1 : 0) : Number(emp.nubank_link_ativo ?? 1);
+  const pixInstituicao = liberados.pix_nubank
+    ? str(f, 'pix_instituicao', 60) || 'Nubank'
+    : String(emp.pix_instituicao || 'Nubank');
+  const nubankChavePix = liberados.pix_nubank
+    ? str(f, 'nubank_chave_pix', 140).replace(/\s+/g, '')
+    : String(emp.nubank_chave_pix ?? '');
+  const nubankCidadePix = liberados.pix_nubank
+    ? str(f, 'nubank_cidade_pix', 30) || 'SAO PAULO'
+    : String(emp.nubank_cidade_pix || 'SAO PAULO');
+  const nubankLinkPadrao = liberados.pix_nubank ? str(f, 'nubank_link_padrao', 400) : String(emp.nubank_link_padrao ?? '');
+  const nupayMerchantKey = liberados.pix_nubank ? str(f, 'nupay_merchant_key', 160) : String(emp.nupay_merchant_key ?? '');
+  const nupayMerchantToken = liberados.pix_nubank ? str(f, 'nupay_merchant_token', 240) : String(emp.nupay_merchant_token ?? '');
+  const infinitepayAtivo = liberados.infinitepay ? (f.get('infinitepay_ativo') ? 1 : 0) : Number(emp.infinitepay_ativo ?? 0);
+  const infinitepayHandle = liberados.infinitepay
+    ? normalizarHandleInfinitePay(str(f, 'infinitepay_handle', 80))
+    : String(emp.infinitepay_handle ?? '');
+  const infinitepayApiKey = liberados.infinitepay ? str(f, 'infinitepay_api_key', 240) : String(emp.infinitepay_api_key ?? '');
+  const emailNotificacoesAtivo = liberados.email
+    ? f.get('email_notificacoes_ativo')
+      ? 1
+      : 0
+    : Number(emp.email_notificacoes_ativo ?? 1);
+  const resendApiKey = liberados.email ? str(f, 'resend_api_key', 240) : String(emp.resend_api_key ?? '');
+  const emailRemetente = liberados.email
+    ? str(f, 'email_remetente', 140) || 'onboarding@resend.dev'
+    : String(emp.email_remetente || 'onboarding@resend.dev');
+  const emailWebhookUrl = liberados.email ? str(f, 'email_webhook_url', 400) : String(emp.email_webhook_url ?? '');
+  const instagramCarrosselAtivo = liberados.instagram
+    ? f.get('instagram_carrossel_ativo')
+      ? 1
+      : 0
+    : Number(emp.instagram_carrossel_ativo ?? 0);
+  const instagramPerfil = liberados.instagram ? str(f, 'instagram_perfil', 160) : String(emp.instagram_perfil ?? '');
+  const instagramAccessToken = liberados.instagram
+    ? str(f, 'instagram_access_token', 500)
+    : String(emp.instagram_access_token ?? '');
+  const instagramCarrosselLimite = liberados.instagram
+    ? Math.max(1, Math.min(20, Math.round(Number(f.get('instagram_carrossel_limite')) || 6)))
+    : Number(emp.instagram_carrossel_limite ?? 6);
+  const nfseBhAtivo = liberados.nfse ? (f.get('nfse_bh_ativo') ? 1 : 0) : Number(emp.nfse_bh_ativo ?? 0);
+  const nfseBhAmbiente = liberados.nfse
+    ? f.get('nfse_bh_ambiente') === 'PRODUCAO'
+      ? 'PRODUCAO'
+      : 'HOMOLOGACAO'
+    : String(emp.nfse_bh_ambiente || 'HOMOLOGACAO');
   const rawModoNfse = String(f.get('nfse_bh_modo_envio') ?? 'HOMOLOGACAO_SIMULADA');
-  const nfseBhModoEnvio = [
-    'FOCUS_NFE',
-    'NUVEM_FISCAL',
-    'PROXY_PBH_ABRASF',
-    'CF_MTLS_DIRETO',
-    'HOMOLOGACAO_SIMULADA',
-  ].includes(rawModoNfse)
-    ? rawModoNfse
-    : 'HOMOLOGACAO_SIMULADA';
-  const nfseBhInscricaoMunicipal = onlyDigits(str(f, 'nfse_bh_inscricao_municipal', 20));
-  const nfseBhItemListaServico = str(f, 'nfse_bh_item_lista_servico', 15) || '14.01';
-  const nfseBhCodigoTributacao = onlyDigits(str(f, 'nfse_bh_codigo_tributacao', 20)) || '140100188';
-  const nfseBhAliquotaIss = Math.max(
-    0,
-    Math.min(10, Math.round((Number(String(f.get('nfse_bh_aliquota_iss') ?? '2').replace(',', '.')) || 0) * 100) / 100),
-  );
-  const nfseBhOptanteSimples = Number(f.get('nfse_bh_optante_simples')) === 2 ? 2 : 1;
-  const nfseBhSerieRps = (str(f, 'nfse_bh_serie_rps', 5) || 'RPS').toUpperCase();
-  const nfseBhProximoRps = Math.max(1, Math.round(Number(f.get('nfse_bh_proximo_rps')) || 1));
-  const nfseBhApiUrl = str(f, 'nfse_bh_api_url', 300);
-  const nfseBhApiToken = str(f, 'nfse_bh_api_token', 300);
-  const removerCertNfse = Boolean(f.get('remover_cert_nfse'));
-  const novoPfxB64 = str(f, 'nfse_bh_cert_pfx_b64', 200_000).replace(/\s+/g, '');
-  const novoCertNome = str(f, 'nfse_bh_cert_nome', 140);
+  const nfseBhModoEnvio = liberados.nfse
+    ? ['FOCUS_NFE', 'NUVEM_FISCAL', 'PROXY_PBH_ABRASF', 'CF_MTLS_DIRETO', 'HOMOLOGACAO_SIMULADA'].includes(rawModoNfse)
+      ? rawModoNfse
+      : 'HOMOLOGACAO_SIMULADA'
+    : String(emp.nfse_bh_modo_envio || 'HOMOLOGACAO_SIMULADA');
+  const nfseBhInscricaoMunicipal = liberados.nfse
+    ? onlyDigits(str(f, 'nfse_bh_inscricao_municipal', 20))
+    : String(emp.nfse_bh_inscricao_municipal ?? '');
+  const nfseBhItemListaServico = liberados.nfse
+    ? str(f, 'nfse_bh_item_lista_servico', 15) || '14.01'
+    : String(emp.nfse_bh_item_lista_servico || '14.01');
+  const nfseBhCodigoTributacao = liberados.nfse
+    ? onlyDigits(str(f, 'nfse_bh_codigo_tributacao', 20)) || '140100188'
+    : String(emp.nfse_bh_codigo_tributacao || '140100188');
+  const nfseBhAliquotaIss = liberados.nfse
+    ? Math.max(
+        0,
+        Math.min(10, Math.round((Number(String(f.get('nfse_bh_aliquota_iss') ?? '2').replace(',', '.')) || 0) * 100) / 100),
+      )
+    : Number(emp.nfse_bh_aliquota_iss ?? 2);
+  const nfseBhOptanteSimples = liberados.nfse
+    ? Number(f.get('nfse_bh_optante_simples')) === 2
+      ? 2
+      : 1
+    : Number(emp.nfse_bh_optante_simples ?? 1);
+  const nfseBhSerieRps = liberados.nfse
+    ? (str(f, 'nfse_bh_serie_rps', 5) || 'RPS').toUpperCase()
+    : String(emp.nfse_bh_serie_rps || 'RPS');
+  const nfseBhProximoRps = liberados.nfse
+    ? Math.max(1, Math.round(Number(f.get('nfse_bh_proximo_rps')) || 1))
+    : Number(emp.nfse_bh_proximo_rps ?? 1);
+  const nfseBhApiUrl = liberados.nfse ? str(f, 'nfse_bh_api_url', 300) : String(emp.nfse_bh_api_url ?? '');
+  const nfseBhApiToken = liberados.nfse ? str(f, 'nfse_bh_api_token', 300) : String(emp.nfse_bh_api_token ?? '');
+  const removerCertNfse = liberados.certificado && Boolean(f.get('remover_cert_nfse'));
+  const novoPfxB64 = liberados.certificado ? str(f, 'nfse_bh_cert_pfx_b64', 200_000).replace(/\s+/g, '') : '';
+  const novoCertNome = liberados.certificado ? str(f, 'nfse_bh_cert_nome', 140) : '';
   const nfseBhCertPfxB64 = removerCertNfse ? '' : novoPfxB64 || String(emp.nfse_bh_cert_pfx_b64 || '');
   const nfseBhCertNome = removerCertNfse ? '' : novoCertNome || String(emp.nfse_bh_cert_nome || '');
-  const novaCertSenha = str(f, 'nfse_bh_cert_senha', 120);
+  const novaCertSenha = liberados.certificado ? str(f, 'nfse_bh_cert_senha', 120) : '';
   const nfseBhCertSenha = removerCertNfse ? '' : novaCertSenha || String(emp.nfse_bh_cert_senha || '');
-  const nfseBhCertPem = removerCertNfse ? '' : str(f, 'nfse_bh_cert_pem', 40_000);
-  const nfseBhChavePem = removerCertNfse ? '' : str(f, 'nfse_bh_chave_pem', 40_000);
+  const nfseBhCertPem = liberados.certificado
+    ? removerCertNfse
+      ? ''
+      : str(f, 'nfse_bh_cert_pem', 40_000)
+    : String(emp.nfse_bh_cert_pem ?? '');
+  const nfseBhChavePem = liberados.certificado
+    ? removerCertNfse
+      ? ''
+      : str(f, 'nfse_bh_chave_pem', 40_000)
+    : String(emp.nfse_bh_chave_pem ?? '');
   const urlNfseLocalDev = !import.meta.env.PROD && /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(nfseBhApiUrl);
 
-  const nfeAtivo = f.get('nfe_ativo') ? 1 : 0;
-  const nfeAmbiente = f.get('nfe_ambiente') === 'PRODUCAO' ? 'PRODUCAO' : 'HOMOLOGACAO';
+  const nfeAtivo = liberados.nfe ? (f.get('nfe_ativo') ? 1 : 0) : Number(emp.nfe_ativo ?? 0);
+  const nfeAmbiente = liberados.nfe
+    ? f.get('nfe_ambiente') === 'PRODUCAO'
+      ? 'PRODUCAO'
+      : 'HOMOLOGACAO'
+    : String(emp.nfe_ambiente || 'HOMOLOGACAO');
   const rawModoNfe = String(f.get('nfe_modo_envio') ?? 'HOMOLOGACAO_SIMULADA');
-  const nfeModoEnvio = [
-    'HOMOLOGACAO_SIMULADA',
-    'PROXY_SEFAZ_MTLS',
-    'CF_MTLS_DIRETO',
-    'FOCUS_NFE',
-    'NUVEM_FISCAL',
-  ].includes(rawModoNfe)
-    ? rawModoNfe
-    : 'HOMOLOGACAO_SIMULADA';
+  const nfeModoEnvio = liberados.nfe
+    ? ['HOMOLOGACAO_SIMULADA', 'PROXY_SEFAZ_MTLS', 'CF_MTLS_DIRETO', 'FOCUS_NFE', 'NUVEM_FISCAL'].includes(rawModoNfe)
+      ? rawModoNfe
+      : 'HOMOLOGACAO_SIMULADA'
+    : String(emp.nfe_modo_envio || 'HOMOLOGACAO_SIMULADA');
   const rawUfNfe = str(f, 'nfe_uf', 2).toUpperCase();
-  const nfeUf = COD_UF_IBGE[rawUfNfe] ? rawUfNfe : 'MG';
-  const nfeCodigoMunicipio = onlyDigits(str(f, 'nfe_codigo_municipio', 7)) || '3106200';
-  const nfeMunicipio = str(f, 'nfe_municipio', 60) || 'Belo Horizonte';
-  const nfeLogradouro = str(f, 'nfe_logradouro', 60);
-  const nfeNumero = str(f, 'nfe_numero', 20);
-  const nfeBairro = str(f, 'nfe_bairro', 60);
-  const nfeCep = onlyDigits(str(f, 'nfe_cep', 9)).slice(0, 8);
-  const nfeInscricaoEstadual = onlyDigits(str(f, 'nfe_inscricao_estadual', 20));
+  const nfeUf = liberados.nfe ? (COD_UF_IBGE[rawUfNfe] ? rawUfNfe : 'MG') : String(emp.nfe_uf || 'MG');
+  const nfeCodigoMunicipio = liberados.nfe
+    ? onlyDigits(str(f, 'nfe_codigo_municipio', 7)) || '3106200'
+    : String(emp.nfe_codigo_municipio || '3106200');
+  const nfeMunicipio = liberados.nfe
+    ? str(f, 'nfe_municipio', 60) || 'Belo Horizonte'
+    : String(emp.nfe_municipio || 'Belo Horizonte');
+  const nfeLogradouro = liberados.nfe ? str(f, 'nfe_logradouro', 60) : String(emp.nfe_logradouro ?? '');
+  const nfeNumero = liberados.nfe ? str(f, 'nfe_numero', 20) : String(emp.nfe_numero ?? '');
+  const nfeBairro = liberados.nfe ? str(f, 'nfe_bairro', 60) : String(emp.nfe_bairro ?? '');
+  const nfeCep = liberados.nfe ? onlyDigits(str(f, 'nfe_cep', 9)).slice(0, 8) : String(emp.nfe_cep ?? '');
+  const nfeInscricaoEstadual = liberados.nfe
+    ? onlyDigits(str(f, 'nfe_inscricao_estadual', 20))
+    : String(emp.nfe_inscricao_estadual ?? '');
   const rawCrt = Number(f.get('nfe_crt')) || 1;
-  const nfeCrt = [1, 2, 3].includes(rawCrt) ? rawCrt : 1;
-  const nfeSerie = Math.max(1, Math.min(999, Math.round(Number(f.get('nfe_serie')) || 1)));
-  const nfeProximoNumero = Math.max(1, Math.round(Number(f.get('nfe_proximo_numero')) || 1));
-  const nfeCfopPadrao = onlyDigits(str(f, 'nfe_cfop_padrao', 4)) || '5102';
-  const nfeNcmPadrao = onlyDigits(str(f, 'nfe_ncm_padrao', 8)).padEnd(8, '0').slice(0, 8) || '00000000';
-  const nfeCsosnPadrao = onlyDigits(str(f, 'nfe_csosn_padrao', 3)) || '102';
-  const nfeNaturezaOperacao = str(f, 'nfe_natureza_operacao', 60) || 'VENDA DE MERCADORIA';
-  const nfeApiUrl = str(f, 'nfe_api_url', 300);
-  const nfeApiToken = str(f, 'nfe_api_token', 300);
+  const nfeCrt = liberados.nfe ? ([1, 2, 3].includes(rawCrt) ? rawCrt : 1) : Number(emp.nfe_crt ?? 1);
+  const nfeSerie = liberados.nfe
+    ? Math.max(1, Math.min(999, Math.round(Number(f.get('nfe_serie')) || 1)))
+    : Number(emp.nfe_serie ?? 1);
+  const nfeProximoNumero = liberados.nfe
+    ? Math.max(1, Math.round(Number(f.get('nfe_proximo_numero')) || 1))
+    : Number(emp.nfe_proximo_numero ?? 1);
+  const nfeCfopPadrao = liberados.nfe
+    ? onlyDigits(str(f, 'nfe_cfop_padrao', 4)) || '5102'
+    : String(emp.nfe_cfop_padrao || '5102');
+  const nfeNcmPadrao = liberados.nfe
+    ? onlyDigits(str(f, 'nfe_ncm_padrao', 8)).padEnd(8, '0').slice(0, 8) || '00000000'
+    : String(emp.nfe_ncm_padrao || '00000000');
+  const nfeCsosnPadrao = liberados.nfe
+    ? onlyDigits(str(f, 'nfe_csosn_padrao', 3)) || '102'
+    : String(emp.nfe_csosn_padrao || '102');
+  const nfeNaturezaOperacao = liberados.nfe
+    ? str(f, 'nfe_natureza_operacao', 60) || 'VENDA DE MERCADORIA'
+    : String(emp.nfe_natureza_operacao || 'VENDA DE MERCADORIA');
+  const nfeApiUrl = liberados.nfe ? str(f, 'nfe_api_url', 300) : String(emp.nfe_api_url ?? '');
+  const nfeApiToken = liberados.nfe ? str(f, 'nfe_api_token', 300) : String(emp.nfe_api_token ?? '');
   const urlNfeLocalDev = !import.meta.env.PROD && /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(nfeApiUrl);
 
   if (
@@ -557,19 +658,19 @@ if (Astro.request.method === 'POST') {
     };
     ok = true;
 
-    if (f.get('testar_conexao_nfse') === '1') {
+    if (liberados.nfse && f.get('testar_conexao_nfse') === '1') {
       const resNfse = await testarConexaoTransmissorNfse(db(), u.empresaId);
       nfseTesteOk = resNfse.ok;
       msgNfseTeste = resNfse.mensagem;
     }
 
-    if (f.get('testar_status_sefaz') === '1') {
+    if (liberados.nfe && f.get('testar_status_sefaz') === '1') {
       const resSefaz = await testarStatusServicoSefaz(db(), u.empresaId);
       nfeTesteOk = resSefaz.ok;
       msgNfeTeste = resSefaz.mensagem;
     }
 
-    if (f.get('testar_email_resend') === '1') {
+    if (liberados.email && f.get('testar_email_resend') === '1') {
       const destTeste = str(f, 'email_destino_teste', 140) || rodapeEmail;
       const resTeste = await enviarEmailTesteConfiguracao({
         empresaNome: lojaNome || emp.nome_fantasia || emp.razao_social,
@@ -582,7 +683,7 @@ if (Astro.request.method === 'POST') {
       msgEmailTeste = resTeste.mensagem;
     }
 
-    if (f.get('sincronizar_instagram') === '1') {
+    if (liberados.instagram && f.get('sincronizar_instagram') === '1') {
       const resSync = await sincronizarFotosInstagramEmpresa(db(), {
         empresaId: u.empresaId,
         accessToken: instagramAccessToken,
@@ -592,7 +693,7 @@ if (Astro.request.method === 'POST') {
       msgInstagram = resSync.mensagem;
     }
 
-    if (f.get('adicionar_foto_instagram') === '1') {
+    if (liberados.instagram && f.get('adicionar_foto_instagram') === '1') {
       const novaImg = str(f, 'instagram_nova_imagem', 400_000);
       const novaLeg = str(f, 'instagram_nova_legenda', 300);
       const novoLink = str(f, 'instagram_novo_permalink', 300);
@@ -618,7 +719,7 @@ if (Astro.request.method === 'POST') {
       }
     }
 
-    const removerFotoId = Number(f.get('remover_foto_instagram')) || 0;
+    const removerFotoId = liberados.instagram ? Number(f.get('remover_foto_instagram')) || 0 : 0;
     if (removerFotoId > 0) {
       await db()
         .prepare('DELETE FROM instagram_fotos WHERE id = ? AND empresa_id = ?')
@@ -725,7 +826,14 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
       </span>
     </div>
     <span class="spacer"></span>
-    <button type="button" class="sec sm" id="btn-toggle-all-cfg">📂 Expandir todos</button>
+    {ehMestre && (
+      <a class="btn sec sm" href={`/admin/parametros?empresa_id=${u.empresaId}`}>
+        🛡️ Gerenciar parâmetros liberados
+      </a>
+    )}
+    {algumParametroLiberado && (
+      <button type="button" class="sec sm" id="btn-toggle-all-cfg">📂 Expandir todos</button>
+    )}
     <a class="btn" href={urlLoja} target="_blank">🛒 Abrir minha loja ({urlLoja}) ↗</a>
   </div>
   {erro && <div class="msg err">{erro}</div>}
@@ -736,6 +844,15 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
   {msgNfeTeste && <div class={`msg ${nfeTesteOk ? 'ok' : 'err'}`}>{msgNfeTeste}</div>}
 
   <form method="post" id="form-loja">
+    {!algumParametroLiberado && (
+      <div class="card" style="border-left:4px solid #f59e0b;background:#fffbeb">
+        <p style="margin:0;color:#92400e;font-size:14px">
+          Nenhum parâmetro está liberado no momento para esta loja. Solicite ao administrador do sistema a liberação dos módulos desejados.
+        </p>
+      </div>
+    )}
+
+    {liberados.identidade && (
     <div class="card cfg-card" style="border-left:4px solid #334155">
       <div class="cfg-head" role="button" tabindex="0" aria-expanded="false">
         <h2>🏪 Identidade, Logomarca e Tempo de Queda do Login</h2>
@@ -806,7 +923,9 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
       </div>
       </div>
     </div>
+    )}
 
+    {liberados.agenda && (
     <div class="card cfg-card" style="border-left:4px solid #0f766e">
       <div class="cfg-head" role="button" tabindex="0" aria-expanded="false">
         <h2 style="color:#0f766e">📅 Agenda de Serviços na Loja Virtual</h2>
@@ -938,7 +1057,9 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
       </div>
       </div>
     </div>
+    )}
 
+    {liberados.frete && (
     <div class="card cfg-card" style="border-left:4px solid #0284c7">
       <div class="cfg-head" role="button" tabindex="0" aria-expanded="false">
         <h2 style="color:#0369a1">🚚 Cálculo de Frete na Loja (Correios, CEP Certo ou Sem Entrega)</h2>
@@ -1007,7 +1128,9 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
       </div>
       </div>
     </div>
+    )}
 
+    {liberados.pix_nubank && (
     <div class="card cfg-card" style="border-left:4px solid #820ad1">
       <div class="cfg-head" role="button" tabindex="0" aria-expanded="false">
         <h2 style="color:#820ad1">💠 Pagamento por PIX e Link de Cobrança Nubank / NuPay</h2>
@@ -1137,7 +1260,9 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
       </div>
       </div>
     </div>
+    )}
 
+    {liberados.infinitepay && (
     <div class="card cfg-card" style="border-left:4px solid #10b981">
       <div class="cfg-head" role="button" tabindex="0" aria-expanded="false">
         <h2 style="color:#047857">💚 Pagamento InfinitePay (Checkout Integrado — Cartão em até 12x e Pix)</h2>
@@ -1193,7 +1318,9 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
       </div>
       </div>
     </div>
+    )}
 
+    {liberados.email && (
     <div class="card cfg-card" style="border-left:4px solid #2563eb">
       <div class="cfg-head" role="button" tabindex="0" aria-expanded="false">
         <h2 style="color:#1d4ed8">✉️ Notificações de E-mail para Clientes (Resend / Webhook)</h2>
@@ -1280,7 +1407,9 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
       </div>
       </div>
     </div>
+    )}
 
+    {liberados.instagram && (
     <div class="card cfg-card" style="border-left:4px solid #d946ef">
       <div class="cfg-head" role="button" tabindex="0" aria-expanded="false">
         <h2 style="color:#a21caf">📸 Integração com Instagram (Fotos Aleatórias no Carrossel de Ofertas)</h2>
@@ -1442,7 +1571,9 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
         </div>
       </div>
     </div>
+    )}
 
+    {liberados.certificado && (
     <div class="card cfg-card" style="border-left:4px solid #059669">
       <div class="cfg-head" role="button" tabindex="0" aria-expanded="false">
         <h2 style="color:#047857">
@@ -1513,7 +1644,9 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
         </div>
       </div>
     </div>
+    )}
 
+    {liberados.nfse && (
     <div class="card cfg-card" style="border-left:4px solid #0f766e">
       <div class="cfg-head" role="button" tabindex="0" aria-expanded="false">
         <h2 style="color:#0f766e">🏛️ Emissão de NFS-e — Prefeitura de Belo Horizonte (BHISS Digital · ABRASF 1.00)</h2>
@@ -1672,7 +1805,9 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
         </div>
       </div>
     </div>
+    )}
 
+    {liberados.nfe && (
     <div class="card cfg-card" style="border-left:4px solid #1d4ed8">
       <div class="cfg-head" role="button" tabindex="0" aria-expanded="false">
         <h2 style="color:#1d4ed8">🧾 Nota Fiscal Eletrônica de Produtos (NF-e 4.00 · Modelo 55 · SEFAZ Homologação / Produção)</h2>
@@ -1847,7 +1982,9 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
         </div>
       </div>
     </div>
+    )}
 
+    {liberados.cores && (
     <div class="card cfg-card" style="border-left:4px solid #eab308">
       <div class="cfg-head" role="button" tabindex="0" aria-expanded="false">
         <h2>🎨 Cores da Loja</h2>
@@ -1884,7 +2021,9 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
       </div>
       </div>
     </div>
+    )}
 
+    {liberados.rodape && (
     <div class="card cfg-card" style="border-left:4px solid #64748b">
       <div class="cfg-head" role="button" tabindex="0" aria-expanded="false">
         <h2>📍 Rodapé Personalizável da Loja (Contato, Suporte e Endereço)</h2>
@@ -1967,7 +2106,9 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
       </div>
       </div>
     </div>
+    )}
 
+    {liberados.preview && (
     <div class="card cfg-card" style="border-left:4px solid #475569">
       <div class="cfg-head" role="button" tabindex="0" aria-expanded="false">
         <h2>👁️ Pré-visualização ao vivo</h2>
@@ -2032,10 +2173,13 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
       </div>
       </div>
     </div>
+    )}
 
-    <div class="row">
-      <button>Salvar personalização</button>
-    </div>
+    {algumParametroLiberado && (
+      <div class="row">
+        <button>Salvar personalização</button>
+      </div>
+    )}
   </form>
 </Layout>
 
@@ -2121,39 +2265,48 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
   const inpRct = document.getElementById('inp-rct');
 
   function syncPreview() {
-    prevBox.style.background = inpCf.value;
-    prevBox.style.color = inpCt.value;
-    prevTop.style.backgroundColor = inpCs.value;
+    if (!prevBox) return;
+    if (inpCf) prevBox.style.background = inpCf.value;
+    if (inpCt) prevBox.style.color = inpCt.value;
+    if (prevTop && inpCs) prevTop.style.backgroundColor = inpCs.value;
     if (prevTopCats && inpCtCat) {
       prevTopCats.style.color = inpCtCat.value;
     }
-    if (inpTopoImg && inpTopoImg.value.trim()) {
-      prevTop.style.backgroundImage = `url('${inpTopoImg.value.trim()}')`;
-      prevTop.style.backgroundSize = 'cover';
-      prevTop.style.backgroundPosition = 'center';
-      prevTop.style.backgroundRepeat = 'no-repeat';
-    } else {
-      prevTop.style.backgroundImage = 'none';
+    if (prevTop) {
+      if (inpTopoImg && inpTopoImg.value.trim()) {
+        prevTop.style.backgroundImage = `url('${inpTopoImg.value.trim()}')`;
+        prevTop.style.backgroundSize = 'cover';
+        prevTop.style.backgroundPosition = 'center';
+        prevTop.style.backgroundRepeat = 'no-repeat';
+      } else {
+        prevTop.style.backgroundImage = 'none';
+      }
     }
-    prevBtn.style.background = inpCp.value;
-    const nome = inpNome.value.trim() || inpNome.placeholder;
-    prevNome.textContent = nome;
-    prevFnome.textContent = nome;
-    if (inpLogo.value.trim()) {
-      prevLogo.src = inpLogo.value.trim();
-      prevLogo.style.display = 'block';
-    } else {
-      prevLogo.style.display = 'none';
+    if (prevBtn && inpCp) prevBtn.style.background = inpCp.value;
+    if (inpNome) {
+      const nome = inpNome.value.trim() || inpNome.placeholder;
+      if (prevNome) prevNome.textContent = nome;
+      if (prevFnome) prevFnome.textContent = nome;
     }
-    prevFooter.style.background = inpRcf.value;
-    prevFooter.style.color = inpRct.value;
-    prevFsobre.textContent = inpRsobre.value.trim() || 'Sua loja virtual oficial.';
-    prevFcontato.textContent =
-      [inpRtel.value.trim(), inpRwhats.value.trim(), inpRemail.value.trim(), inpRhor.value.trim()]
-        .filter(Boolean)
-        .join(' · ') || 'Telefone, WhatsApp e E-mail';
-    prevFsuporte.textContent = inpRsup.value.trim() || 'Dúvidas sobre pedidos, entregas e trocas.';
-    prevFend.textContent = inpRend.value.trim() || 'Endereço da loja';
+    if (prevLogo && inpLogo) {
+      if (inpLogo.value.trim()) {
+        prevLogo.src = inpLogo.value.trim();
+        prevLogo.style.display = 'block';
+      } else {
+        prevLogo.style.display = 'none';
+      }
+    }
+    if (prevFooter && inpRcf) prevFooter.style.background = inpRcf.value;
+    if (prevFooter && inpRct) prevFooter.style.color = inpRct.value;
+    if (prevFsobre && inpRsobre) prevFsobre.textContent = inpRsobre.value.trim() || 'Sua loja virtual oficial.';
+    if (prevFcontato && inpRtel && inpRwhats && inpRemail && inpRhor) {
+      prevFcontato.textContent =
+        [inpRtel.value.trim(), inpRwhats.value.trim(), inpRemail.value.trim(), inpRhor.value.trim()]
+          .filter(Boolean)
+          .join(' · ') || 'Telefone, WhatsApp e E-mail';
+    }
+    if (prevFsuporte && inpRsup) prevFsuporte.textContent = inpRsup.value.trim() || 'Dúvidas sobre pedidos, entregas e trocas.';
+    if (prevFend && inpRend) prevFend.textContent = inpRend.value.trim() || 'Endereço da loja';
   }
 
   [
@@ -2202,32 +2355,34 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
   }
 
   // Converte imagem selecionada para Data-URL compactada (até 320px de largura) para salvar direto no banco
-  inpFile.addEventListener('change', () => {
-    const file = inpFile.files && inpFile.files[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const img = new Image();
-      img.onload = () => {
-        const maxW = 320;
-        const maxH = 120;
-        let w = img.width;
-        let h = img.height;
-        const ratio = Math.min(maxW / w, maxH / h, 1);
-        w = Math.round(w * ratio);
-        h = Math.round(h * ratio);
-        const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, 0, 0, w, h);
-        inpLogo.value = canvas.toDataURL('image/png');
-        syncPreview();
+  if (inpFile && inpLogo) {
+    inpFile.addEventListener('change', () => {
+      const file = inpFile.files && inpFile.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const img = new Image();
+        img.onload = () => {
+          const maxW = 320;
+          const maxH = 120;
+          let w = img.width;
+          let h = img.height;
+          const ratio = Math.min(maxW / w, maxH / h, 1);
+          w = Math.round(w * ratio);
+          h = Math.round(h * ratio);
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, w, h);
+          inpLogo.value = canvas.toDataURL('image/png');
+          syncPreview();
+        };
+        img.src = String(reader.result);
       };
-      img.src = String(reader.result);
-    };
-    reader.readAsDataURL(file);
-  });
+      reader.readAsDataURL(file);
+    });
+  }
 
   // Converte imagem de fundo da barra de título selecionada para Data-URL panorâmica (até 1320x240)
   if (inpFileTopo && inpTopoImg) {

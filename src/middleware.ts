@@ -74,6 +74,9 @@ export const onRequest = defineMiddleware(async (ctx, next) => {
     }
     return ctx.redirect('/login');
   }
+  if ((path === '/admin' || path.startsWith('/admin/')) && user?.login !== 'mestre') {
+    return ctx.redirect('/?erro=permissao');
+  }
   if ((path.startsWith('/usuarios') || path.startsWith('/loja-config')) && user?.perfil !== 'admin') {
     return ctx.redirect('/?erro=permissao');
   }

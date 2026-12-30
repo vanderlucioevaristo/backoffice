@@ -59,6 +59,8 @@ const movimentacoesAtivo = [
 ].includes(active);
 
 const configuracaoAtivo = ['loja-config', 'conta'].includes(active);
+const administracaoAtivo = ['admin-parametros'].includes(active);
+const ehMestre = user?.login === 'mestre';
 const movimentacoesAlerta = qtdPedidosNovos > 0 || qtdAgendamentosNovos > 0;
 ---
 <!doctype html>
@@ -377,6 +379,27 @@ const movimentacoesAlerta = qtdPedidosNovos > 0 || qtdAgendamentosNovos > 0;
                 </div>
               </div>
             </div>
+
+            {ehMestre && (
+              <div class="nav-dd">
+                <button
+                  type="button"
+                  class={`nav-dd-btn ${administracaoAtivo ? 'on' : ''}`.trim()}
+                  aria-haspopup="true"
+                  aria-expanded="false"
+                >
+                  <span>Administração</span>
+                  <span class="nav-dd-caret" aria-hidden="true">▼</span>
+                </button>
+                <div class="nav-dd-menu" role="menu">
+                  <div class="nav-dd-panel">
+                    <a href="/admin/parametros" class={active === 'admin-parametros' ? 'on' : ''} role="menuitem">
+                      Parâmetros da Loja
+                    </a>
+                  </div>
+                </div>
+              </div>
+            )}
 
             {user?.perfil === 'admin' && (
               <a href="/api-docs" class={active === 'swagger' ? 'on' : ''}>Swagger</a>

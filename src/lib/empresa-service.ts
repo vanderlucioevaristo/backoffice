@@ -2038,6 +2038,8 @@ export const ICONES_CATEGORIAS_COMUNS: Array<{ icone: string; rotulo: string }> 
   { icone: '💄', rotulo: 'Beleza, Cosméticos e Perfumaria' },
   { icone: '💊', rotulo: 'Saúde e Farmácia' },
   { icone: '🛒', rotulo: 'Alimentos e Supermercado' },
+  { icone: '🍬', rotulo: 'Doces' },
+  { icone: '🎂', rotulo: 'Bolos' },
   { icone: '🍷', rotulo: 'Bebidas e Adega' },
   { icone: '🐾', rotulo: 'Pet Shop e Animais' },
   { icone: '🧸', rotulo: 'Brinquedos e Infantil' },
@@ -2085,6 +2087,8 @@ export function iconeCategoriaLoja(categoriaRaw?: string | null, iconeCustom?: s
   if (c.includes('livro') || c.includes('papelaria') || c.includes('educacao')) return '📚';
   if (c.includes('auto') || c.includes('carro') || c.includes('moto')) return '🚗';
   if (c.includes('pet') || c.includes('animal')) return '🐾';
+  if (c.includes('bolo') || c.includes('torta')) return '🎂';
+  if (c.includes('doce') || c.includes('brigadeiro') || c.includes('sobremesa') || c.includes('confeit')) return '🍬';
   if (c.includes('alimento') || c.includes('bebida') || c.includes('mercado')) return '🛒';
   if (c.includes('brinquedo') || c.includes('infantil') || c.includes('bebe')) return '🧸';
   if (c.includes('saude') || c.includes('farmacia')) return '💊';

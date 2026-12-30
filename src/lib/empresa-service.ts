@@ -3491,3 +3491,139 @@ export async function sincronizarMovimentacoesEstoqueManual(
 
   return { inseridas };
 }
+
+export const MAX_FOTOS_PRODUTO = 8;
+
+export function validarUrlImagemProduto(raw: string): boolean {
+  const s = String(raw ?? '').trim();
+  if (!s || s.length > 400_000) return false;
+  return /^(https?:\/\/|data:image\/)/i.test(s);
+}
+
+/**
+ * Persiste a galeria de imagens de um produto em `produtos_fotos` (até 8 fotos)
+ * e mantém `produtos.foto` sincronizada com a imagem principal (capa).
+ */
+export async function salvarFotosProduto(
+  database: D1Like,
+  empresaId: number,
+  produtoId: number,
+  fotosEntrada: string[],
+  principalIdx = 0,
+): Promise<{ fotos: string[]; capa: string | null }> {
+  const unicas: string[] = [];
+  const vistas = new Set<string>();
+  for (const raw of fotosEntrada || []) {
+    const url = String(raw ?? '').trim().slice(0, 400_000);
+    if (!url || vistas.has(url) || !validarUrlImagemProduto(url)) continue;
+    vistas.add(url);
+    unicas.push(url);
+    if (unicas.length >= MAX_FOTOS_PRODUTO) break;
+  }
+
+  const pIdx = principalIdx >= 0 && principalIdx < unicas.length ? principalIdx : 0;
+  if (pIdx > 0 && unicas.length > 1) {
+    const [escolhida] = unicas.splice(pIdx, 1);
+    unicas.unshift(escolhida);
+  }
+
+  const capa = unicas[0] ?? null;
+
+  await database
+    .prepare('DELETE FROM produtos_fotos WHERE empresa_id = ? AND produto_id = ?')
+    .bind(empresaId, produtoId)
+    .run();
+
+  for (let i = 0; i < unicas.length; i++) {
+    await database
+      .prepare(
+        `INSERT INTO produtos_fotos (empresa_id, produto_id, imagem_url, ordem, principal)
+         VALUES (?, ?, ?, ?, ?)`,
+      )
+      .bind(empresaId, produtoId, unicas[i], i, i === 0 ? 1 : 0)
+      .run();
+  }
+
+  await database
+    .prepare("UPDATE produtos SET foto = ?, atualizado_em = datetime('now') WHERE id = ? AND empresa_id = ?")
+    .bind(capa, produtoId, empresaId)
+    .run();
+
+  return { fotos: unicas, capa };
+}
+
+/**
+ * Retorna todas as fotos cadastradas para um produto (com fallback para `produtos.foto`).
+ */
+export async function listarFotosProduto(
+  database: D1Like,
+  empresaId: number,
+  produtoId: number,
+  fotoFallback?: string | null,
+): Promise<string[]> {
+  try {
+    const { results } = await database
+      .prepare(
+        `SELECT imagem_url
+           FROM produtos_fotos
+          WHERE empresa_id = ? AND produto_id = ?
+          ORDER BY principal DESC, ordem ASC, id ASC`,
+      )
+      .bind(empresaId, produtoId)
+      .all<{ imagem_url: string }>();
+    const lista = (results || []).map((r) => String(r.imagem_url ?? '').trim()).filter(Boolean);
+    if (lista.length > 0) return lista;
+  } catch {
+    // Tabela pode não existir em bancos legados
+  }
+  const fb = String(fotoFallback ?? '').trim();
+  return fb ? [fb] : [];
+}
+
+/**
+ * Carrega em lote o mapa produto_id -> lista de imagens para a vitrine (sem N+1 queries).
+ */
+export async function listarMapaFotosProdutos(
+  database: D1Like,
+  empresaId: number,
+  produtos: Array<{ id: number; foto?: string | null }>,
+): Promise<Map<number, string[]>> {
+  const mapa = new Map<number, string[]>();
+  const ids = produtos.map((p) => Number(p.id)).filter((id) => id > 0);
+  if (ids.length === 0) return mapa;
+
+  try {
+    const { results } = await database
+      .prepare(
+        `SELECT produto_id, imagem_url
+           FROM produtos_fotos
+          WHERE empresa_id = ?
+          ORDER BY produto_id ASC, principal DESC, ordem ASC, id ASC`,
+      )
+      .bind(empresaId)
+      .all<{ produto_id: number; imagem_url: string }>();
+    const idSet = new Set(ids);
+    for (const r of results || []) {
+      const pid = Number(r.produto_id);
+      if (!idSet.has(pid)) continue;
+      const url = String(r.imagem_url ?? '').trim();
+      if (!url) continue;
+      const arr = mapa.get(pid) ?? [];
+      arr.push(url);
+      mapa.set(pid, arr);
+    }
+  } catch {
+    // Fallback silencioso para produtos.foto
+  }
+
+  for (const p of produtos) {
+    const pid = Number(p.id);
+    const existentes = mapa.get(pid);
+    if (!existentes || existentes.length === 0) {
+      const fb = String(p.foto ?? '').trim();
+      mapa.set(pid, fb ? [fb] : []);
+    }
+  }
+
+  return mapa;
+}

@@ -365,6 +365,16 @@ export async function ensureSchema(): Promise<void> {
         criado_em TEXT NOT NULL DEFAULT (datetime('now')),
         UNIQUE (empresa_id, instagram_media_id)
       )`,
+      `CREATE TABLE IF NOT EXISTS produtos_fotos (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        empresa_id INTEGER NOT NULL REFERENCES empresas(id) ON DELETE CASCADE,
+        produto_id INTEGER NOT NULL REFERENCES produtos(id) ON DELETE CASCADE,
+        imagem_url TEXT NOT NULL,
+        ordem INTEGER NOT NULL DEFAULT 0,
+        principal INTEGER NOT NULL DEFAULT 0,
+        criado_em TEXT NOT NULL DEFAULT (datetime('now'))
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_produtos_fotos_prod ON produtos_fotos (empresa_id, produto_id, principal DESC, ordem ASC, id ASC)`,
       `CREATE TABLE IF NOT EXISTS nfse_emissoes (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         empresa_id INTEGER NOT NULL REFERENCES empresas(id) ON DELETE CASCADE,

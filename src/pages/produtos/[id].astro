@@ -3,8 +3,12 @@ import Layout from '../../layouts/Layout.astro';
 import { db } from '../../lib/auth';
 import {
   iconeCategoriaLoja,
+  listarFotosProduto,
+  MAX_FOTOS_PRODUTO,
   registrarMovimentacaoCadastroProduto,
+  salvarFotosProduto,
   sincronizarCategoriasProdutos,
+  validarUrlImagemProduto,
 } from '../../lib/empresa-service';
 import { str, onlyDigits, UNIDADES, parseNum, formatDoc } from '../../lib/validate';
 
@@ -55,11 +59,13 @@ let p: Record<string, any> = {
   ativo: 1,
 };
 let vinculos: FornVinculo[] = [];
+let fotosProduto: string[] = [];
 
 if (!isNew) {
   const row = await db().prepare('SELECT * FROM produtos WHERE id = ? AND empresa_id = ?').bind(id, u.empresaId).first<any>();
   if (!row) return Astro.redirect('/produtos');
   p = { ...p, ...row };
+  fotosProduto = await listarFotosProduto(db(), u.empresaId, id, p.foto);
 
   try {
     const { results: vincs } = await db()
@@ -87,8 +93,30 @@ if (Astro.request.method === 'POST') {
   }
 
   const unid = str(f, 'unidade', 10).toUpperCase();
-  let foto = str(f, 'foto', 400_000);
-  if (f.get('remover_foto')) foto = '';
+  const fotosBrutas = f
+    .getAll('fotos_lista')
+    .map((x) => String(x ?? '').trim().slice(0, 400_000))
+    .filter(Boolean);
+  if (fotosBrutas.length === 0) {
+    const fotoLegada = str(f, 'foto', 400_000);
+    if (fotoLegada && !f.get('remover_foto')) fotosBrutas.push(fotoLegada);
+  }
+  const fotosUnicas: string[] = [];
+  const fotosSet = new Set<string>();
+  let fotoInvalida = false;
+  for (const urlImg of fotosBrutas) {
+    if (!validarUrlImagemProduto(urlImg)) {
+      fotoInvalida = true;
+      break;
+    }
+    if (!fotosSet.has(urlImg)) {
+      fotosSet.add(urlImg);
+      fotosUnicas.push(urlImg);
+      if (fotosUnicas.length >= MAX_FOTOS_PRODUTO) break;
+    }
+  }
+  fotosProduto = fotosUnicas;
+  const foto = fotosProduto[0] ?? '';
   const estoqueAnterior = isNew ? 0 : Number(p.estoque_atual ?? 0);
 
   p = {
@@ -168,7 +196,7 @@ if (Astro.request.method === 'POST') {
 
   if (!erro) {
     if (!p.nome) erro = 'Informe o nome do produto.';
-    else if (p.foto && !/^(https?:\/\/|data:image\/)/i.test(p.foto)) erro = 'A foto deve ser uma imagem enviada do computador ou uma URL válida (http/https).';
+    else if (fotoInvalida) erro = 'Cada foto deve ser uma imagem enviada do computador ou uma URL válida (http/https).';
     else if (p.preco_custo < 0 || p.preco_venda < 0) erro = 'Os preços não podem ser negativos.';
     else if (p.estoque_minimo < 0) erro = 'O estoque mínimo não pode ser negativo.';
     else if (p.ncm && p.ncm.length !== 8) erro = 'O NCM deve conter 8 dígitos.';
@@ -204,6 +232,8 @@ if (Astro.request.method === 'POST') {
         .run();
       await db().prepare('DELETE FROM produtos_fornecedores WHERE produto_id = ? AND empresa_id = ?').bind(id, u.empresaId).run();
     }
+
+    await salvarFotosProduto(db(), u.empresaId, produtoId, fotosProduto, 0);
 
     await registrarMovimentacaoCadastroProduto(db(), {
       empresaId: u.empresaId,
@@ -323,26 +353,37 @@ const rowsToRender: FornVinculo[] =
           <textarea name="descricao" rows="2">{v('descricao')}</textarea>
         </div>
 
-        <div class="c5" style="grid-column:span 5">
-          <label>Foto do produto (enviar arquivo do computador)</label>
-          <input type="file" id="inp-file-foto" accept="image/*" />
-        </div>
-        <div class="c5" style="grid-column:span 5">
-          <label>Ou URL da foto do produto</label>
-          <input name="foto" id="inp-foto" value={v('foto')} placeholder="https://..." />
-        </div>
-        <div class="c2" style="display:flex;flex-direction:column;align-items:center;justify-content:center">
-          <img
-            id="prev-foto"
-            src={v('foto') || ''}
-            alt="Prévia da foto"
-            style={`width:76px;height:76px;object-fit:cover;border:1px solid var(--bd);border-radius:8px;background:#f9fafb;${v('foto') ? '' : 'display:none'}`}
-          />
-          {v('foto') && (
-            <label class="check" style="font-size:12px;margin-top:4px">
-              <input type="checkbox" name="remover_foto" value="1" /> Remover
-            </label>
-          )}
+        <div class="c12">
+          <div style="padding:12px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px">
+            <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;flex-wrap:wrap">
+              <strong style="font-size:14px">📷 Imagens do produto (galeria — até {MAX_FOTOS_PRODUTO} fotos)</strong>
+              <span id="fotos-contador" class="muted" style="font-size:12.5px;font-weight:600">
+                {fotosProduto.length} / {MAX_FOTOS_PRODUTO} imagem(ns)
+              </span>
+            </div>
+            <p class="muted" style="margin:0 0 10px;font-size:12.5px">
+              A primeira imagem (<strong>⭐ Capa</strong>) aparece na vitrine, carrinho e pedidos. As demais aparecem na galeria quando o cliente abre o produto.
+            </p>
+            <div class="grid" style="align-items:end">
+              <div class="c6">
+                <label for="inp-file-fotos">Enviar arquivos do computador (pode selecionar vários)</label>
+                <input type="file" id="inp-file-fotos" accept="image/*" multiple />
+              </div>
+              <div class="c6">
+                <label for="inp-url-foto">Ou adicionar imagem por URL</label>
+                <div class="row" style="gap:6px">
+                  <input type="url" id="inp-url-foto" placeholder="https://exemplo.com/imagem.jpg" />
+                  <button type="button" class="btn sec sm" id="btn-add-url-foto" style="white-space:nowrap">
+                    + Adicionar URL
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div id="fotos-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:10px;margin-top:12px"></div>
+            <div id="fotos-hidden-inputs"></div>
+            <input type="hidden" name="foto" id="inp-foto-capa" value={fotosProduto[0] ?? ''} />
+          </div>
+          <script type="application/json" id="fotos-iniciais-json" set:html={JSON.stringify(fotosProduto)}></script>
         </div>
       </div>
     </div>
@@ -593,48 +634,211 @@ const rowsToRender: FornVinculo[] =
   [inpPeso, inpComp, inpLarg, inpAlt].forEach((el) => el && el.addEventListener('input', syncCubagem));
   syncCubagem();
 
-  // Upload/redimensionamento e pré-visualização da foto do produto
-  const inpFileFoto = document.getElementById('inp-file-foto');
-  const inpFoto = document.getElementById('inp-foto');
-  const prevFoto = document.getElementById('prev-foto');
+  // Galeria de múltiplas imagens do produto (upload múltiplo, URL, reordenação e escolha de capa)
+  (function () {
+    const MAX_FOTOS = 8;
+    const inpFileFotos = document.getElementById('inp-file-fotos');
+    const inpUrlFoto = document.getElementById('inp-url-foto');
+    const btnAddUrlFoto = document.getElementById('btn-add-url-foto');
+    const fotosGrid = document.getElementById('fotos-grid');
+    const fotosHidden = document.getElementById('fotos-hidden-inputs');
+    const inpFotoCapa = document.getElementById('inp-foto-capa');
+    const fotosContador = document.getElementById('fotos-contador');
+    const fotosJsonEl = document.getElementById('fotos-iniciais-json');
 
-  inpFoto.addEventListener('input', () => {
-    const val = inpFoto.value.trim();
-    if (val) {
-      prevFoto.src = val;
-      prevFoto.style.display = 'block';
-    } else {
-      prevFoto.style.display = 'none';
+    let fotos = [];
+    try {
+      const parsed = JSON.parse(fotosJsonEl?.textContent || '[]');
+      if (Array.isArray(parsed)) fotos = parsed.filter((x) => typeof x === 'string' && x.trim());
+    } catch {}
+
+    function renderFotos() {
+      if (!fotosGrid || !fotosHidden) return;
+      fotosGrid.innerHTML = '';
+      fotosHidden.innerHTML = '';
+      if (inpFotoCapa) inpFotoCapa.value = fotos[0] || '';
+      if (fotosContador) fotosContador.textContent = fotos.length + ' / ' + MAX_FOTOS + ' imagem(ns)';
+
+      if (fotos.length === 0) {
+        fotosGrid.innerHTML = '<div class="muted" style="grid-column:1/-1;font-size:12.5px;padding:8px 0">Nenhuma imagem adicionada ainda.</div>';
+        return;
+      }
+
+      fotos.forEach((src, idx) => {
+        const hid = document.createElement('input');
+        hid.type = 'hidden';
+        hid.name = 'fotos_lista';
+        hid.value = src;
+        fotosHidden.appendChild(hid);
+
+        const card = document.createElement('div');
+        card.style.cssText =
+          'background:#fff;border:' +
+          (idx === 0 ? '2px solid #2563eb' : '1px solid #cbd5e1') +
+          ';border-radius:10px;padding:6px;display:flex;flex-direction:column;gap:6px;position:relative';
+
+        const imgWrap = document.createElement('div');
+        imgWrap.style.cssText = 'width:100%;height:96px;border-radius:6px;background:#f8fafc;display:flex;align-items:center;justify-content:center;overflow:hidden;position:relative';
+
+        const img = document.createElement('img');
+        img.src = src;
+        img.alt = 'Imagem ' + (idx + 1);
+        img.style.cssText = 'max-width:100%;max-height:100%;object-fit:contain';
+        imgWrap.appendChild(img);
+
+        if (idx === 0) {
+          const badge = document.createElement('span');
+          badge.textContent = '⭐ Capa';
+          badge.style.cssText =
+            'position:absolute;top:4px;left:4px;background:#2563eb;color:#fff;font-size:10px;font-weight:700;padding:2px 6px;border-radius:999px';
+          imgWrap.appendChild(badge);
+        }
+        card.appendChild(imgWrap);
+
+        const actions = document.createElement('div');
+        actions.style.cssText = 'display:flex;gap:4px;justify-content:space-between;align-items:center';
+
+        if (idx > 0) {
+          const btnCapa = document.createElement('button');
+          btnCapa.type = 'button';
+          btnCapa.className = 'btn sec sm';
+          btnCapa.textContent = '⭐ Capa';
+          btnCapa.title = 'Definir como foto principal (capa)';
+          btnCapa.style.cssText = 'padding:2px 6px;font-size:11px;flex:1';
+          btnCapa.addEventListener('click', () => {
+            const [item] = fotos.splice(idx, 1);
+            fotos.unshift(item);
+            renderFotos();
+          });
+          actions.appendChild(btnCapa);
+        } else {
+          const sp = document.createElement('span');
+          sp.className = 'muted';
+          sp.style.fontSize = '11px';
+          sp.textContent = 'Principal';
+          actions.appendChild(sp);
+        }
+
+        const moveWrap = document.createElement('div');
+        moveWrap.style.cssText = 'display:flex;gap:3px';
+
+        if (idx > 0) {
+          const btnL = document.createElement('button');
+          btnL.type = 'button';
+          btnL.className = 'btn sec sm';
+          btnL.textContent = '◀';
+          btnL.title = 'Mover para esquerda';
+          btnL.style.cssText = 'padding:2px 5px;font-size:10px';
+          btnL.addEventListener('click', () => {
+            [fotos[idx - 1], fotos[idx]] = [fotos[idx], fotos[idx - 1]];
+            renderFotos();
+          });
+          moveWrap.appendChild(btnL);
+        }
+        if (idx < fotos.length - 1) {
+          const btnR = document.createElement('button');
+          btnR.type = 'button';
+          btnR.className = 'btn sec sm';
+          btnR.textContent = '▶';
+          btnR.title = 'Mover para direita';
+          btnR.style.cssText = 'padding:2px 5px;font-size:10px';
+          btnR.addEventListener('click', () => {
+            [fotos[idx + 1], fotos[idx]] = [fotos[idx], fotos[idx + 1]];
+            renderFotos();
+          });
+          moveWrap.appendChild(btnR);
+        }
+
+        const btnRm = document.createElement('button');
+        btnRm.type = 'button';
+        btnRm.className = 'btn sec sm';
+        btnRm.textContent = '✕';
+        btnRm.title = 'Remover imagem';
+        btnRm.style.cssText = 'padding:2px 6px;font-size:11px;color:#dc2626';
+        btnRm.addEventListener('click', () => {
+          fotos.splice(idx, 1);
+          renderFotos();
+        });
+        moveWrap.appendChild(btnRm);
+
+        actions.appendChild(moveWrap);
+        card.appendChild(actions);
+        fotosGrid.appendChild(card);
+      });
     }
-  });
 
-  inpFileFoto.addEventListener('change', () => {
-    const file = inpFileFoto.files && inpFileFoto.files[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const img = new Image();
-      img.onload = () => {
-        const max = 480;
-        const ratio = Math.min(max / img.width, max / img.height, 1);
-        const w = Math.round(img.width * ratio);
-        const h = Math.round(img.height * ratio);
-        const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d');
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, w, h);
-        ctx.drawImage(img, 0, 0, w, h);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.84);
-        inpFoto.value = dataUrl;
-        prevFoto.src = dataUrl;
-        prevFoto.style.display = 'block';
-      };
-      img.src = String(reader.result);
-    };
-    reader.readAsDataURL(file);
-  });
+    function comprimirArquivo(file) {
+      return new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const img = new Image();
+          img.onload = () => {
+            const max = 480;
+            const ratio = Math.min(max / img.width, max / img.height, 1);
+            const w = Math.round(img.width * ratio);
+            const h = Math.round(img.height * ratio);
+            const canvas = document.createElement('canvas');
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, w, h);
+            ctx.drawImage(img, 0, 0, w, h);
+            resolve(canvas.toDataURL('image/jpeg', 0.82));
+          };
+          img.onerror = () => resolve(null);
+          img.src = String(reader.result);
+        };
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(file);
+      });
+    }
+
+    inpFileFotos?.addEventListener('change', async () => {
+      const files = Array.from(inpFileFotos.files || []);
+      if (files.length === 0) return;
+      for (const file of files) {
+        if (fotos.length >= MAX_FOTOS) {
+          alert('Limite máximo de ' + MAX_FOTOS + ' imagens por produto atingido.');
+          break;
+        }
+        const dataUrl = await comprimirArquivo(file);
+        if (dataUrl && !fotos.includes(dataUrl)) {
+          fotos.push(dataUrl);
+        }
+      }
+      inpFileFotos.value = '';
+      renderFotos();
+    });
+
+    function adicionarUrl() {
+      const url = (inpUrlFoto?.value || '').trim();
+      if (!url) return;
+      if (!/^https?:\/\//i.test(url)) {
+        alert('Informe uma URL válida começando com http:// ou https://');
+        return;
+      }
+      if (fotos.length >= MAX_FOTOS) {
+        alert('Limite máximo de ' + MAX_FOTOS + ' imagens por produto atingido.');
+        return;
+      }
+      if (!fotos.includes(url)) {
+        fotos.push(url);
+        renderFotos();
+      }
+      if (inpUrlFoto) inpUrlFoto.value = '';
+    }
+
+    btnAddUrlFoto?.addEventListener('click', adicionarUrl);
+    inpUrlFoto?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        adicionarUrl();
+      }
+    });
+
+    renderFotos();
+  })();
 
   // Gerenciamento dinâmico das linhas de fornecedores
   const tbody = document.getElementById('tbody-forn');

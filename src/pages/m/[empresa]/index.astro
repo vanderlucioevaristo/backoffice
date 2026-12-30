@@ -1,7 +1,13 @@
 ---
 import MobileLojaLayout from '../../../layouts/MobileLojaLayout.astro';
 import { db } from '../../../lib/auth';
-import { iconeCategoriaLoja, listarIdsFavoritosCliente, registrarConsultaCategoria, registrarInsercaoCarrinhoProduto } from '../../../lib/empresa-service';
+import {
+  iconeCategoriaLoja,
+  listarIdsFavoritosCliente,
+  listarMapaFotosProdutos,
+  registrarConsultaCategoria,
+  registrarInsercaoCarrinhoProduto,
+} from '../../../lib/empresa-service';
 import { calcularResumoFreteVitrine } from '../../../lib/loja-pedidos';
 import { contextoMobile, redirectLoginMobile } from '../../../lib/loja-mobile';
 import { formatMoney, formatQty, nowLocalIso, onlyDigits, parseNum } from '../../../lib/validate';
@@ -163,8 +169,6 @@ const freteDe = (p: Produto) =>
     precoUnit: p.preco_oferta ?? p.preco_venda,
   });
 
-const produtos = produtosRows.map((p) => ({ ...p, freteResumo: freteDe(p).curto }));
-
 const { results: ofertas } = await db()
   .prepare(
     `SELECT o.id AS oferta_id, o.titulo_oferta, o.preco_oferta,
@@ -187,6 +191,17 @@ const { results: ofertas } = await db()
   )
   .bind(empresa.id, agora, agora)
   .all<Produto & { oferta_id: number }>();
+
+const mapaFotos = await listarMapaFotosProdutos(db(), empresa.id, [
+  ...produtosRows.map((p) => ({ id: p.id, foto: p.foto })),
+  ...ofertas.map((o) => ({ id: o.id, foto: o.foto })),
+]);
+
+const produtos = produtosRows.map((p) => ({
+  ...p,
+  freteResumo: freteDe(p).curto,
+  fotos: mapaFotos.get(p.id) ?? (p.foto ? [p.foto] : []),
+}));
 
 const precoDe = (p: Produto) => Number(p.preco_oferta ?? p.preco_venda);
 const descontoDe = (p: Produto) =>
@@ -272,6 +287,7 @@ const semFiltro = !cat && !q && !somenteFavoritos;
                 ? <img src={p.foto} alt={p.nome} loading="lazy" />
                 : <div class="m-photo-empty">📦</div>}
               {descontoDe(p) > 0 && <span class="m-disc">-{descontoDe(p)}%</span>}
+              {p.fotos.length > 1 && <span class="m-photos-pill">📷 {p.fotos.length}</span>}
               <button
                 type="button"
                 class:list={['m-fav', { ativo: idsFavoritos.has(p.id) }]}
@@ -534,6 +550,85 @@ const semFiltro = !cat && !q && !somenteFavoritos;
     margin-top: 14px;
   }
   .m-sheet-acao .m-btn { flex: 1; }
+  .m-photos-pill {
+    position: absolute;
+    bottom: 8px;
+    left: 8px;
+    background: rgba(15, 23, 42, .72);
+    color: #fff;
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 6px;
+    border-radius: 999px;
+  }
+  .m-gal-stage {
+    position: relative;
+    width: 100%;
+    height: 220px;
+    border-radius: 14px;
+    background: #fff;
+    border: 1px solid #e5e7eb;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    margin-bottom: 8px;
+  }
+  .m-gal-stage img {
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: contain;
+  }
+  .m-gal-nav {
+    position: absolute;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 34px;
+    height: 34px;
+    border-radius: 999px;
+    border: 1px solid #d1d5db;
+    background: rgba(255, 255, 255, .92);
+    color: #111827;
+    font-size: 20px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .m-gal-nav.prev { left: 8px; }
+  .m-gal-nav.next { right: 8px; }
+  .m-gal-count {
+    position: absolute;
+    bottom: 8px;
+    right: 8px;
+    background: rgba(15, 23, 42, .72);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+  .m-gal-thumbs {
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    padding-bottom: 4px;
+    margin-bottom: 8px;
+  }
+  .m-gal-thumb {
+    width: 50px;
+    height: 50px;
+    padding: 2px;
+    border-radius: 9px;
+    border: 1.5px solid #d1d5db;
+    background: #fff;
+    flex: none;
+    overflow: hidden;
+    cursor: pointer;
+  }
+  .m-gal-thumb.ativo { border-color: var(--mPr); }
+  .m-gal-thumb img { width: 100%; height: 100%; object-fit: contain; }
 </style>
 
 <script define:vars={{ codigo: empCodigo, itens: produtos }}>
@@ -552,9 +647,34 @@ const semFiltro = !cat && !q && !somenteFavoritos;
     produtoSelecionado = p;
     qtdSelecionada = 1;
     const preco = Number(p.preco_oferta ?? p.preco_venda);
+    const fotos = Array.isArray(p.fotos) && p.fotos.length > 0 ? p.fotos : (p.foto ? [p.foto] : []);
+    let galIdx = 0;
+
+    const blocoMidia =
+      fotos.length === 0
+        ? '<div class="m-sheet-foto-vazia">📦</div>'
+        : fotos.length === 1
+          ? `<img class="m-sheet-foto" src="${escapar(fotos[0])}" alt="${escapar(p.nome)}" />`
+          : `
+            <div class="m-gal-stage" id="mGalStage">
+              <img id="mGalImg" src="${escapar(fotos[0])}" alt="${escapar(p.nome)}" />
+              <button type="button" class="m-gal-nav prev" id="mGalPrev" aria-label="Foto anterior">‹</button>
+              <button type="button" class="m-gal-nav next" id="mGalNext" aria-label="Próxima foto">›</button>
+              <span class="m-gal-count" id="mGalCount">1 / ${fotos.length}</span>
+            </div>
+            <div class="m-gal-thumbs" id="mGalThumbs">
+              ${fotos
+                .map(
+                  (src, idx) =>
+                    `<button type="button" class="m-gal-thumb${idx === 0 ? ' ativo' : ''}" data-gal-idx="${idx}" aria-label="Foto ${idx + 1}"><img src="${escapar(src)}" alt="" /></button>`,
+                )
+                .join('')}
+            </div>
+          `;
+
     sheetConteudo.innerHTML = `
       <div class="m-sheet-bar"></div>
-      ${p.foto ? `<img class="m-sheet-foto" src="${escapar(p.foto)}" alt="${escapar(p.nome)}" />` : '<div class="m-sheet-foto-vazia">📦</div>'}
+      ${blocoMidia}
       <h2>${escapar(p.nome)}</h2>
       <div class="m-sheet-preco">R$ ${preco.toFixed(2).replace('.', ',')}</div>
       ${p.preco_oferta ? `<div class="m-old-price">De R$ ${Number(p.preco_venda).toFixed(2).replace('.', ',')}</div>` : ''}
@@ -577,6 +697,35 @@ const semFiltro = !cat && !q && !somenteFavoritos;
     document.getElementById('fecharSheet')?.addEventListener('click', fecharProduto);
     document.getElementById('qtyMenos')?.addEventListener('click', () => ajustarQtd(-1));
     document.getElementById('qtyMais')?.addEventListener('click', () => ajustarQtd(1));
+
+    if (fotos.length > 1) {
+      const imgEl = document.getElementById('mGalImg');
+      const countEl = document.getElementById('mGalCount');
+      const thumbBtns = Array.from(document.querySelectorAll('#mGalThumbs .m-gal-thumb'));
+      const stageEl = document.getElementById('mGalStage');
+
+      const irPara = (novoIdx) => {
+        galIdx = (novoIdx + fotos.length) % fotos.length;
+        if (imgEl) imgEl.src = fotos[galIdx];
+        if (countEl) countEl.textContent = (galIdx + 1) + ' / ' + fotos.length;
+        thumbBtns.forEach((b, i) => b.classList.toggle('ativo', i === galIdx));
+      };
+
+      document.getElementById('mGalPrev')?.addEventListener('click', () => irPara(galIdx - 1));
+      document.getElementById('mGalNext')?.addEventListener('click', () => irPara(galIdx + 1));
+      thumbBtns.forEach((b) => {
+        b.addEventListener('click', () => irPara(Number(b.getAttribute('data-gal-idx')) || 0));
+      });
+
+      let touchX = 0;
+      stageEl?.addEventListener('touchstart', (ev) => {
+        touchX = ev.changedTouches?.[0]?.clientX ?? 0;
+      }, { passive: true });
+      stageEl?.addEventListener('touchend', (ev) => {
+        const dx = (ev.changedTouches?.[0]?.clientX ?? 0) - touchX;
+        if (Math.abs(dx) > 36) irPara(dx < 0 ? galIdx + 1 : galIdx - 1);
+      }, { passive: true });
+    }
   }
 
   function ajustarQtd(delta) {

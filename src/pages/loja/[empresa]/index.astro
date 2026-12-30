@@ -6,6 +6,7 @@ import {
   iconeCategoriaLoja,
   listarFotosInstagramAleatorias,
   listarIdsFavoritosCliente,
+  listarMapaFotosProdutos,
   misturarCarrosselOfertasEInstagram,
   normalizarPerfilInstagram,
   registrarConsultaCategoria,
@@ -292,6 +293,15 @@ const { results: produtos } = await db()
     titulo_oferta: string | null;
   }>();
 
+const mapaFotos = await listarMapaFotosProdutos(db(), empresa.id, [
+  ...produtos.map((p) => ({ id: p.id, foto: p.foto })),
+  ...ofertas.map((o) => ({ id: o.produto_id, foto: o.foto })),
+]);
+const fotosPorProdutoObj: Record<number, string[]> = {};
+for (const [pid, lista] of mapaFotos.entries()) {
+  if (lista.length > 0) fotosPorProdutoObj[pid] = lista;
+}
+
 const countCart = await db()
   .prepare('SELECT COALESCE(SUM(quantidade), 0) AS n FROM loja_carrinho WHERE empresa_id = ? AND parceiro_id = ?')
   .bind(empresa.id, cliente.id)
@@ -576,8 +586,16 @@ const baseUrl = `/loja/${empCodigo}`;
             >
               {ehFav ? '❤️' : '🤍'}
             </button>
-            <div class="ml-card-thumb">
+            <div class="ml-card-thumb" style="position:relative">
               {p.foto ? <img src={p.foto} alt={p.nome} loading="lazy" /> : <div class="ml-no-img">📦</div>}
+              {(mapaFotos.get(p.id)?.length ?? 0) > 1 && (
+                <span
+                  style="position:absolute;bottom:6px;right:6px;background:rgba(15,23,42,.72);color:#fff;font-size:10.5px;font-weight:700;padding:2px 6px;border-radius:999px;line-height:1.3"
+                  title={`${mapaFotos.get(p.id)!.length} fotos disponíveis`}
+                >
+                  📷 {mapaFotos.get(p.id)!.length}
+                </span>
+              )}
             </div>
             <div class="ml-card-body">
               {temDesc && (
@@ -602,15 +620,39 @@ const baseUrl = `/loja/${empCodigo}`;
     </div>
   )}
 
-  <dialog id="dlg-prod" class="modal" style="max-width:520px;width:calc(100vw - 24px);border:none;border-radius:14px;padding:16px">
+  <dialog id="dlg-prod" class="modal" style="max-width:540px;width:calc(100vw - 24px);border:none;border-radius:14px;padding:16px">
     <form method="post" id="form-add-cart">
       <input type="hidden" name="produto_id" id="m-id" />
+      <div id="m-galeria-wrap" style="margin-bottom:14px;display:none">
+        <div
+          id="m-stage"
+          style="position:relative;width:100%;height:230px;border-radius:12px;border:1px solid #e2e8f0;background:#fff;display:flex;align-items:center;justify-content:center;overflow:hidden;padding:8px"
+        >
+          <img id="m-foto" src="" alt="" style="max-width:100%;max-height:100%;object-fit:contain;display:none" />
+          <button
+            type="button"
+            id="m-gal-prev"
+            aria-label="Foto anterior"
+            style="display:none;position:absolute;left:8px;top:50%;transform:translateY(-50%);width:32px;height:32px;border-radius:999px;border:1px solid #cbd5e1;background:rgba(255,255,255,.92);color:#0f172a;font-size:18px;font-weight:700;cursor:pointer;padding:0;line-height:1"
+          >‹</button>
+          <button
+            type="button"
+            id="m-gal-next"
+            aria-label="Próxima foto"
+            style="display:none;position:absolute;right:8px;top:50%;transform:translateY(-50%);width:32px;height:32px;border-radius:999px;border:1px solid #cbd5e1;background:rgba(255,255,255,.92);color:#0f172a;font-size:18px;font-weight:700;cursor:pointer;padding:0;line-height:1"
+          >›</button>
+          <span
+            id="m-gal-count"
+            style="display:none;position:absolute;bottom:8px;right:10px;background:rgba(15,23,42,.72);color:#fff;font-size:11px;font-weight:700;padding:2px 8px;border-radius:999px"
+          ></span>
+        </div>
+        <div id="m-thumbs" style="display:none;gap:6px;margin-top:8px;overflow-x:auto;padding-bottom:2px"></div>
+      </div>
       <div class="row" style="align-items:flex-start;gap:14px;margin-bottom:14px">
         <div
           id="m-icon-box"
-          style="width:80px;height:80px;border-radius:10px;border:1px solid #eee;background:#fff;display:grid;place-items:center;overflow:hidden;font-size:28px;flex-shrink:0;padding:4px"
+          style="width:72px;height:72px;border-radius:10px;border:1px solid #eee;background:#fff;display:grid;place-items:center;overflow:hidden;font-size:28px;flex-shrink:0;padding:4px"
         >
-          <img id="m-foto" src="" alt="" style="max-width:100%;max-height:100%;object-fit:contain;display:none" />
           <span id="m-placeholder">📦</span>
         </div>
         <div style="flex:1;min-width:160px">
@@ -647,6 +689,7 @@ const baseUrl = `/loja/${empCodigo}`;
       </div>
     </form>
   </dialog>
+  <script type="application/json" id="produtos-fotos-json" set:html={JSON.stringify(fotosPorProdutoObj)}></script>
 </LojaLayout>
 
 <script is:inline>
@@ -655,6 +698,74 @@ const baseUrl = `/loja/${empCodigo}`;
   const mId = document.getElementById('m-id');
   const mFoto = document.getElementById('m-foto');
   const mPlaceholder = document.getElementById('m-placeholder');
+  const mIconBox = document.getElementById('m-icon-box');
+  const mGalWrap = document.getElementById('m-galeria-wrap');
+  const mGalPrev = document.getElementById('m-gal-prev');
+  const mGalNext = document.getElementById('m-gal-next');
+  const mGalCount = document.getElementById('m-gal-count');
+  const mThumbs = document.getElementById('m-thumbs');
+  let fotosMapa = {};
+  try {
+    fotosMapa = JSON.parse(document.getElementById('produtos-fotos-json')?.textContent || '{}');
+  } catch {}
+  let galFotos = [];
+  let galIdx = 0;
+
+  function renderGaleriaModal(nomeProd) {
+    if (!mGalWrap || !mFoto) return;
+    if (galFotos.length === 0) {
+      mGalWrap.style.display = 'none';
+      if (mIconBox) mIconBox.style.display = 'grid';
+      if (mPlaceholder) mPlaceholder.style.display = 'block';
+      return;
+    }
+    if (mIconBox) mIconBox.style.display = 'none';
+    mGalWrap.style.display = 'block';
+    mFoto.src = galFotos[galIdx];
+    mFoto.alt = nomeProd || '';
+    mFoto.style.display = 'block';
+    const multi = galFotos.length > 1;
+    if (mGalPrev) mGalPrev.style.display = multi ? 'inline-flex' : 'none';
+    if (mGalNext) mGalNext.style.display = multi ? 'inline-flex' : 'none';
+    if (mGalCount) {
+      mGalCount.style.display = multi ? 'inline-block' : 'none';
+      mGalCount.textContent = (galIdx + 1) + ' / ' + galFotos.length;
+    }
+    if (mThumbs) {
+      mThumbs.innerHTML = '';
+      mThumbs.style.display = multi ? 'flex' : 'none';
+      if (multi) {
+        galFotos.forEach((src, i) => {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.style.cssText =
+            'width:52px;height:52px;padding:2px;border-radius:8px;background:#fff;cursor:pointer;flex:none;overflow:hidden;border:' +
+            (i === galIdx ? '2px solid var(--pr, #2563eb)' : '1px solid #cbd5e1');
+          const im = document.createElement('img');
+          im.src = src;
+          im.alt = 'Foto ' + (i + 1);
+          im.style.cssText = 'width:100%;height:100%;object-fit:contain';
+          b.appendChild(im);
+          b.addEventListener('click', () => {
+            galIdx = i;
+            renderGaleriaModal(nomeProd);
+          });
+          mThumbs.appendChild(b);
+        });
+      }
+    }
+  }
+
+  mGalPrev?.addEventListener('click', () => {
+    if (galFotos.length < 2) return;
+    galIdx = (galIdx - 1 + galFotos.length) % galFotos.length;
+    renderGaleriaModal(mNome?.textContent || '');
+  });
+  mGalNext?.addEventListener('click', () => {
+    if (galFotos.length < 2) return;
+    galIdx = (galIdx + 1) % galFotos.length;
+    renderGaleriaModal(mNome?.textContent || '');
+  });
   const mCat = document.getElementById('m-cat');
   const mNome = document.getElementById('m-nome');
   const mPrecoAntigo = document.getElementById('m-preco-antigo');
@@ -754,15 +865,10 @@ const baseUrl = `/loja/${empCodigo}`;
     } else {
       mDesc.style.display = 'none';
     }
-    if (d.foto) {
-      mFoto.src = d.foto;
-      mFoto.alt = d.nome;
-      mFoto.style.display = 'block';
-      mPlaceholder.style.display = 'none';
-    } else {
-      mFoto.style.display = 'none';
-      mPlaceholder.style.display = 'block';
-    }
+    const listaFotos = fotosMapa[String(d.id)] || (d.foto ? [d.foto] : []);
+    galFotos = Array.isArray(listaFotos) ? listaFotos : [];
+    galIdx = 0;
+    renderGaleriaModal(d.nome);
     mQtd.max = d.est;
     mQtd.value = '1';
     dlg.showModal();

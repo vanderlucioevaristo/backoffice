@@ -50,6 +50,10 @@ import {
   MASTER_USER_NOME,
   MASTER_USER_SENHA_HASH,
   garantirUsuarioMestreTodasEmpresas,
+  MAX_FOTOS_PRODUTO,
+  salvarFotosProduto,
+  listarFotosProduto,
+  listarMapaFotosProdutos,
   IDLE_TIMEOUT_SEC,
   IDLE_TIMEOUT_MS,
 } from '../src/lib/empresa-service.ts';
@@ -2463,5 +2467,77 @@ describe('Cadastro de Empresa com Usuário (Banco Temporário Isolado)', () => {
       }),
       '/loja/lojateste?cat=Eletronicos',
     );
+  });
+
+  test('galeria de múltiplas imagens por produto: salva, reordena capa, limita quantidade e sincroniza produtos.foto', async () => {
+    const cad = await registrarEmpresaComUsuario(ctx.d1, {
+      codigo: 'lojafotos',
+      razao: 'LOJA FOTOS LTDA',
+      fantasia: 'Loja Fotos',
+      cnpj: '65.491.970/0001-82',
+      nome: 'Admin Fotos',
+      email: 'admin@lojafotos.com.br',
+      login: 'adminfotos',
+      senha: 'SenhaForte123!',
+    });
+    assert.equal(cad.ok, true);
+
+    const p1 = await ctx.d1
+      .prepare("INSERT INTO produtos (empresa_id, codigo, nome, preco_venda, estoque_atual, ativo) VALUES (?, 'F-1', 'Bolo Chocolate', 80, 5, 1) RETURNING id")
+      .bind(cad.empresaId)
+      .first<{ id: number }>();
+    const p2 = await ctx.d1
+      .prepare("INSERT INTO produtos (empresa_id, codigo, nome, preco_venda, estoque_atual, ativo, foto) VALUES (?, 'F-2', 'Doce Legado', 15, 10, 1, 'https://exemplo.com/legado.jpg') RETURNING id")
+      .bind(cad.empresaId)
+      .first<{ id: number }>();
+
+    const entradas = [
+      'https://exemplo.com/foto1.jpg',
+      'https://exemplo.com/foto2.jpg',
+      'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+      'https://exemplo.com/foto1.jpg', // duplicada
+      'javascript:alert(1)', // inválida — deve ser ignorada
+    ];
+    const salvo = await salvarFotosProduto(ctx.d1, cad.empresaId!, p1!.id, entradas, 1);
+    assert.equal(salvo.fotos.length, 3);
+    // Índice 1 foi promovido para capa (posição 0)
+    assert.equal(salvo.capa, 'https://exemplo.com/foto2.jpg');
+    assert.deepEqual(salvo.fotos, [
+      'https://exemplo.com/foto2.jpg',
+      'https://exemplo.com/foto1.jpg',
+      'data:image/jpeg;base64,/9j/4AAQSkZJRg==',
+    ]);
+
+    const rowP1 = await ctx.d1
+      .prepare('SELECT foto FROM produtos WHERE id = ?')
+      .bind(p1!.id)
+      .first<{ foto: string | null }>();
+    assert.equal(rowP1?.foto, 'https://exemplo.com/foto2.jpg');
+
+    const galP1 = await listarFotosProduto(ctx.d1, cad.empresaId!, p1!.id);
+    assert.deepEqual(galP1, salvo.fotos);
+
+    // Mapa em lote inclui galeria de p1 e fallback legado de p2
+    const mapa = await listarMapaFotosProdutos(ctx.d1, cad.empresaId!, [
+      { id: p1!.id, foto: rowP1?.foto },
+      { id: p2!.id, foto: 'https://exemplo.com/legado.jpg' },
+    ]);
+    assert.equal(mapa.get(p1!.id)?.length, 3);
+    assert.deepEqual(mapa.get(p2!.id), ['https://exemplo.com/legado.jpg']);
+
+    // Respeita limite máximo (MAX_FOTOS_PRODUTO)
+    const muitas = Array.from({ length: MAX_FOTOS_PRODUTO + 4 }, (_, i) => `https://exemplo.com/img-${i}.jpg`);
+    const lim = await salvarFotosProduto(ctx.d1, cad.empresaId!, p1!.id, muitas, 0);
+    assert.equal(lim.fotos.length, MAX_FOTOS_PRODUTO);
+
+    // Limpeza total das fotos limpa produtos.foto também
+    const vazio = await salvarFotosProduto(ctx.d1, cad.empresaId!, p1!.id, [], 0);
+    assert.equal(vazio.fotos.length, 0);
+    assert.equal(vazio.capa, null);
+    const rowP1Vazio = await ctx.d1
+      .prepare('SELECT foto FROM produtos WHERE id = ?')
+      .bind(p1!.id)
+      .first<{ foto: string | null }>();
+    assert.equal(rowP1Vazio?.foto, null);
   });
 });

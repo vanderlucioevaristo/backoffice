@@ -44,6 +44,8 @@ import {
   registrarPingVisitaLoja,
   obterMetricasDashboardLoja,
   gerarManifestoPwaLoja,
+  registrarMovimentacaoCadastroProduto,
+  sincronizarMovimentacoesEstoqueManual,
   IDLE_TIMEOUT_SEC,
   IDLE_TIMEOUT_MS,
 } from '../src/lib/empresa-service.ts';
@@ -2200,5 +2202,135 @@ describe('Cadastro de Empresa com Usuário (Banco Temporário Isolado)', () => {
       .bind(prod!.id)
       .first<{ estoque_atual: number }>();
     assert.equal(Number(estoqueEstornado?.estoque_atual), 5);
+  });
+
+  test('movimentações de estoque: registra entradas/edições manuais de produtos e reconcilia produtos antigos sem Kardex', async () => {
+    const cad = await registrarEmpresaComUsuario(ctx.d1, {
+      codigo: 'lojaestoque',
+      razao: 'LOJA ESTOQUE MANUAL LTDA',
+      fantasia: 'Loja Estoque',
+      cnpj: '65.491.970/0001-82',
+      nome: 'Admin Estoque',
+      email: 'admin@lojaestoque.com.br',
+      login: 'adminest',
+      senha: 'SenhaForte123!',
+    });
+    assert.equal(cad.ok, true);
+
+    // 1. Produto cadastrado manualmente agora com estoque inicial 15
+    const pNovo = await ctx.d1
+      .prepare(
+        `INSERT INTO produtos (empresa_id, codigo, nome, preco_custo, preco_venda, estoque_atual, ativo)
+         VALUES (?, 'MAN-001', 'Produto Manual Novo', 25, 50, 15, 1) RETURNING id`,
+      )
+      .bind(cad.empresaId)
+      .first<{ id: number }>();
+    assert.ok(pNovo?.id);
+
+    const r1 = await registrarMovimentacaoCadastroProduto(ctx.d1, {
+      empresaId: cad.empresaId!,
+      produtoId: pNovo!.id,
+      estoqueAnterior: 0,
+      estoqueNovo: 15,
+      precoCusto: 25,
+      usuarioId: cad.usuarioId!,
+      isNew: true,
+    });
+    assert.equal(r1.registrada, true);
+    assert.equal(r1.tipo, 'E');
+    assert.equal(r1.delta, 15);
+
+    // Edição manual aumentando estoque (15 -> 22), reduzindo (22 -> 19) e sem alteração (19 -> 19)
+    const r2 = await registrarMovimentacaoCadastroProduto(ctx.d1, {
+      empresaId: cad.empresaId!,
+      produtoId: pNovo!.id,
+      estoqueAnterior: 15,
+      estoqueNovo: 22,
+      precoCusto: 25,
+      usuarioId: cad.usuarioId!,
+      isNew: false,
+    });
+    assert.equal(r2.registrada, true);
+    assert.equal(r2.tipo, 'E');
+    assert.equal(r2.delta, 7);
+
+    const r3 = await registrarMovimentacaoCadastroProduto(ctx.d1, {
+      empresaId: cad.empresaId!,
+      produtoId: pNovo!.id,
+      estoqueAnterior: 22,
+      estoqueNovo: 19,
+      precoCusto: 25,
+      usuarioId: cad.usuarioId!,
+      isNew: false,
+    });
+    assert.equal(r3.registrada, true);
+    assert.equal(r3.tipo, 'S');
+    assert.equal(r3.delta, -3);
+
+    const r4 = await registrarMovimentacaoCadastroProduto(ctx.d1, {
+      empresaId: cad.empresaId!,
+      produtoId: pNovo!.id,
+      estoqueAnterior: 19,
+      estoqueNovo: 19,
+      precoCusto: 25,
+      usuarioId: cad.usuarioId!,
+      isNew: false,
+    });
+    assert.equal(r4.registrada, false);
+
+    await ctx.d1
+      .prepare('UPDATE produtos SET estoque_atual = 19 WHERE id = ?')
+      .bind(pNovo!.id)
+      .run();
+
+    // 2. Produto legado inserido manualmente antes (sem nenhuma movimentação no Kardex)
+    const pLegado = await ctx.d1
+      .prepare(
+        `INSERT INTO produtos (empresa_id, codigo, nome, preco_custo, preco_venda, estoque_atual, ativo, criado_em)
+         VALUES (?, 'LEG-001', 'Produto Legado Manual', 10, 30, 8, 1, '2026-11-17 10:00:00') RETURNING id`,
+      )
+      .bind(cad.empresaId)
+      .first<{ id: number }>();
+
+    // 3. Produto legado que teve venda antes de ter entrada registrada + edição manual posterior
+    const pMisto = await ctx.d1
+      .prepare(
+        `INSERT INTO produtos (empresa_id, codigo, nome, preco_custo, preco_venda, estoque_atual, ativo, criado_em, atualizado_em)
+         VALUES (?, 'MIS-001', 'Produto Legado Com Venda', 40, 80, 5, 1, '2026-11-17 10:00:00', '2026-11-20 12:00:00') RETURNING id`,
+      )
+      .bind(cad.empresaId)
+      .first<{ id: number }>();
+    await ctx.d1
+      .prepare(
+        `INSERT INTO estoque_movimentacoes
+           (empresa_id, produto_id, tipo, origem, quantidade, saldo_anterior, saldo_posterior, custo_unitario, observacao, criado_em)
+         VALUES (?, ?, 'S', 'VENDA', -1, 3, 2, 40, 'Venda #1', '2026-11-18 15:00:00')`,
+      )
+      .bind(cad.empresaId, pMisto!.id)
+      .run();
+
+    const sync1 = await sincronizarMovimentacoesEstoqueManual(ctx.d1, cad.empresaId!);
+    assert.equal(sync1.inseridas, 3); // 1 para pLegado + 2 para pMisto (entrada inicial 0->3 + ajuste 2->5)
+
+    // Verifica que reexecutar é 100% idempotente
+    const sync2 = await sincronizarMovimentacoesEstoqueManual(ctx.d1, cad.empresaId!);
+    assert.equal(sync2.inseridas, 0);
+
+    // Verifica ordem cronológica do pMisto: entrada inicial (0->3), venda (3->2), entrada manual posterior (2->5)
+    const { results: movsMisto } = await ctx.d1
+      .prepare(
+        'SELECT tipo, origem, quantidade, saldo_anterior, saldo_posterior FROM estoque_movimentacoes WHERE produto_id = ? ORDER BY criado_em ASC, id ASC',
+      )
+      .bind(pMisto!.id)
+      .all<any>();
+    assert.equal(movsMisto.length, 3);
+    assert.deepEqual(
+      movsMisto.map((m: any) => [m.tipo, m.origem, Number(m.quantidade), Number(m.saldo_anterior), Number(m.saldo_posterior)]),
+      [
+        ['E', 'CADASTRO_MANUAL', 3, 0, 3],
+        ['S', 'VENDA', -1, 3, 2],
+        ['E', 'CADASTRO_MANUAL', 3, 2, 5],
+      ],
+    );
   });
 });

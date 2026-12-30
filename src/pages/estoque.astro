@@ -1,7 +1,10 @@
 ---
 import Layout from '../layouts/Layout.astro';
 import { db } from '../lib/auth';
-import { calcularStatusVencimentoProduto } from '../lib/empresa-service';
+import {
+  calcularStatusVencimentoProduto,
+  sincronizarMovimentacoesEstoqueManual,
+} from '../lib/empresa-service';
 import { str, parseNum, formatMoney, formatQty } from '../lib/validate';
 
 const u = Astro.locals.user!;
@@ -82,8 +85,12 @@ if (Astro.request.method === 'POST') {
 
 const filtroProduto = Number(sp.get('produto')) || 0;
 const filtroTipo = sp.get('tipo') ?? '';
+const filtroOrigem = sp.get('origem') ?? '';
 const buscaResumo = (sp.get('q') ?? '').trim().toLowerCase();
 const sitResumo = sp.get('sit') ?? '';
+
+// Garante que produtos entrados ou ajustados manualmente também apareçam no Kardex
+await sincronizarMovimentacoesEstoqueManual(db(), u.empresaId);
 
 const produtosComVenc = produtos.map((pr) => ({
   ...pr,
@@ -126,6 +133,15 @@ if (['E', 'S', 'A'].includes(filtroTipo)) {
   where.push('m.tipo = ?');
   args.push(filtroTipo);
 }
+if (filtroOrigem === 'NF_ENTRADA') {
+  where.push("m.origem = 'NF_ENTRADA'");
+} else if (filtroOrigem === 'MANUAL') {
+  where.push("m.origem IN ('CADASTRO_MANUAL', 'AJUSTE_MANUAL')");
+} else if (filtroOrigem === 'VENDA') {
+  where.push("m.origem = 'VENDA'");
+} else if (filtroOrigem === 'ESTORNO') {
+  where.push("m.origem IN ('CANCEL_PEDIDO', 'CANCEL_NF')");
+}
 
 const W = where.join(' AND ');
 const total = (await db().prepare(`SELECT COUNT(*) c FROM estoque_movimentacoes m WHERE ${W}`).bind(...args).first<{ c: number }>())!.c;
@@ -137,11 +153,30 @@ const { results: movs } = await db()
        JOIN produtos p ON p.id = m.produto_id AND p.empresa_id = m.empresa_id
        LEFT JOIN usuarios us ON us.id = m.usuario_id AND us.empresa_id = m.empresa_id
       WHERE ${W}
-      ORDER BY m.id DESC
+      ORDER BY m.criado_em DESC, m.id DESC
       LIMIT ? OFFSET ?`,
   )
   .bind(...args, PER, (page - 1) * PER)
   .all<any>();
+
+const origemInfo = (origem: string) => {
+  switch (origem) {
+    case 'NF_ENTRADA':
+      return { label: 'Nota Fiscal', style: 'background:#dbeafe;color:#1d4ed8' };
+    case 'CADASTRO_MANUAL':
+      return { label: 'Cadastro Manual', style: 'background:#f3e8ff;color:#7e22ce' };
+    case 'AJUSTE_MANUAL':
+      return { label: 'Ajuste Manual', style: 'background:#fef3c7;color:#92400e' };
+    case 'VENDA':
+      return { label: 'Venda', style: 'background:#ffedd5;color:#c2410c' };
+    case 'CANCEL_PEDIDO':
+      return { label: 'Estorno Pedido', style: 'background:#dcfce7;color:#166534' };
+    case 'CANCEL_NF':
+      return { label: 'Estorno NF', style: 'background:#fee2e2;color:#b91c1c' };
+    default:
+      return { label: origem || 'Outro', style: 'background:#f1f5f9;color:#475569' };
+  }
+};
 
 const pages = Math.max(1, Math.ceil(total / PER));
 const link = (p: number) => {
@@ -364,11 +399,18 @@ const link = (p: number) => {
       <option value="">Todos os produtos</option>
       {produtos.map((pr) => <option value={pr.id} selected={filtroProduto === pr.id}>{pr.nome}</option>)}
     </select>
-    <select name="tipo" style="max-width:180px">
+    <select name="tipo" style="max-width:170px">
       <option value="">Todos os tipos</option>
       <option value="E" selected={filtroTipo === 'E'}>Entradas</option>
       <option value="S" selected={filtroTipo === 'S'}>Saídas / Estornos</option>
       <option value="A" selected={filtroTipo === 'A'}>Ajustes de saldo</option>
+    </select>
+    <select name="origem" style="max-width:210px">
+      <option value="">Todas as origens</option>
+      <option value="NF_ENTRADA" selected={filtroOrigem === 'NF_ENTRADA'}>Entrada por Nota Fiscal</option>
+      <option value="MANUAL" selected={filtroOrigem === 'MANUAL'}>Entrada / Ajuste Manual</option>
+      <option value="VENDA" selected={filtroOrigem === 'VENDA'}>Vendas / Pedidos</option>
+      <option value="ESTORNO" selected={filtroOrigem === 'ESTORNO'}>Estornos</option>
     </select>
     <button class="btn sec">Filtrar</button>
   </form>
@@ -388,14 +430,19 @@ const link = (p: number) => {
       </thead>
       <tbody>
         {movs.length === 0 && <tr><td colspan="7" class="muted">Nenhuma movimentação registrada ainda.</td></tr>}
-        {movs.map((m) => (
+        {movs.map((m) => {
+          const orig = origemInfo(m.origem);
+          return (
           <tr>
             <td class="muted" style="white-space:nowrap">{m.criado_em}</td>
             <td><a href={`/produtos/${m.produto_id}`}>{m.produto_nome}</a></td>
             <td>
-              {m.tipo === 'E' && <span class="tag">Entrada</span>}
-              {m.tipo === 'S' && <span class="tag f">Saída</span>}
-              {m.tipo === 'A' && <span class="tag off">Ajuste</span>}
+              <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">
+                {m.tipo === 'E' && <span class="tag">Entrada</span>}
+                {m.tipo === 'S' && <span class="tag f">Saída</span>}
+                {m.tipo === 'A' && <span class="tag off">Ajuste</span>}
+                <span class="tag" style={orig.style}>{orig.label}</span>
+              </div>
             </td>
             <td>
               <strong style={`color:${m.quantidade >= 0 ? 'var(--ok)' : 'var(--dg)'}`}>
@@ -409,13 +456,16 @@ const link = (p: number) => {
             <td>
               {m.origem === 'NF_ENTRADA' && m.referencia_id ? (
                 <a href={`/notas-entrada/${m.referencia_id}`}>{m.observacao}</a>
+              ) : (m.origem === 'VENDA' || m.origem === 'CANCEL_PEDIDO') && m.referencia_id ? (
+                <a href={`/pedidos/${m.referencia_id}`}>{m.observacao}</a>
               ) : (
                 m.observacao
               )}
               {m.usuario_nome && <span class="muted"> · {m.usuario_nome}</span>}
             </td>
           </tr>
-        ))}
+          );
+        })}
       </tbody>
     </table>
   </div>

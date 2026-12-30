@@ -1,7 +1,11 @@
 ---
 import Layout from '../../layouts/Layout.astro';
 import { db } from '../../lib/auth';
-import { iconeCategoriaLoja, sincronizarCategoriasProdutos } from '../../lib/empresa-service';
+import {
+  iconeCategoriaLoja,
+  registrarMovimentacaoCadastroProduto,
+  sincronizarCategoriasProdutos,
+} from '../../lib/empresa-service';
 import { str, onlyDigits, UNIDADES, parseNum, formatDoc } from '../../lib/validate';
 
 const u = Astro.locals.user!;
@@ -85,6 +89,7 @@ if (Astro.request.method === 'POST') {
   const unid = str(f, 'unidade', 10).toUpperCase();
   let foto = str(f, 'foto', 400_000);
   if (f.get('remover_foto')) foto = '';
+  const estoqueAnterior = isNew ? 0 : Number(p.estoque_atual ?? 0);
 
   p = {
     ...p,
@@ -199,6 +204,16 @@ if (Astro.request.method === 'POST') {
         .run();
       await db().prepare('DELETE FROM produtos_fornecedores WHERE produto_id = ? AND empresa_id = ?').bind(id, u.empresaId).run();
     }
+
+    await registrarMovimentacaoCadastroProduto(db(), {
+      empresaId: u.empresaId,
+      produtoId,
+      estoqueAnterior,
+      estoqueNovo: p.estoque_atual,
+      precoCusto: p.preco_custo,
+      usuarioId: u.id,
+      isNew,
+    });
 
     for (const vinc of vinculos) {
       await db()

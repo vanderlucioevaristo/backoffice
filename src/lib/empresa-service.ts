@@ -3256,3 +3256,183 @@ export function gerarManifestoPwaLoja(empresa: {
     icons,
   };
 }
+
+/**
+ * Grava uma movimentação no Kardex (estoque_movimentacoes) sempre que um produto
+ * é cadastrado manualmente com estoque inicial > 0 ou tem seu estoque alterado
+ * manualmente no cadastro do produto.
+ */
+export async function registrarMovimentacaoCadastroProduto(
+  database: D1Like,
+  params: {
+    empresaId: number;
+    produtoId: number;
+    estoqueAnterior: number;
+    estoqueNovo: number;
+    precoCusto?: number | null;
+    usuarioId?: number | null;
+    isNew: boolean;
+  },
+): Promise<{ registrada: boolean; tipo?: 'E' | 'S'; delta?: number }> {
+  const saldoAnt = Number(params.estoqueAnterior ?? 0);
+  const saldoPost = Number(params.estoqueNovo ?? 0);
+  const delta = saldoPost - saldoAnt;
+
+  if (Math.abs(delta) <= 0.000001) {
+    return { registrada: false };
+  }
+
+  const tipo: 'E' | 'S' = delta > 0 ? 'E' : 'S';
+  const observacao = params.isNew
+    ? 'Entrada inicial no cadastro manual do produto'
+    : delta > 0
+      ? 'Entrada manual no cadastro do produto'
+      : 'Saída / redução manual no cadastro do produto';
+
+  await database
+    .prepare(
+      `INSERT INTO estoque_movimentacoes
+         (empresa_id, produto_id, tipo, origem, quantidade, saldo_anterior, saldo_posterior, custo_unitario, observacao, usuario_id)
+       VALUES (?, ?, ?, 'CADASTRO_MANUAL', ?, ?, ?, ?, ?, ?)`,
+    )
+    .bind(
+      params.empresaId,
+      params.produtoId,
+      tipo,
+      delta,
+      saldoAnt,
+      saldoPost,
+      params.precoCusto ?? null,
+      observacao,
+      params.usuarioId ?? null,
+    )
+    .run();
+
+  return { registrada: true, tipo, delta };
+}
+
+/**
+ * Reconcilia de forma idempotente produtos que entraram ou tiveram estoque alterado
+ * manualmente antes do registro automático no Kardex, garantindo que todos apareçam
+ * em "Histórico de movimentações (Kardex)" com origem CADASTRO_MANUAL.
+ */
+export async function sincronizarMovimentacoesEstoqueManual(
+  database: D1Like,
+  empresaId: number,
+): Promise<{ inseridas: number }> {
+  const { results: produtos } = await database
+    .prepare(
+      `SELECT p.id, p.estoque_atual, p.preco_custo, p.criado_em, p.atualizado_em,
+              (SELECT m.saldo_anterior FROM estoque_movimentacoes m
+                WHERE m.produto_id = p.id AND m.empresa_id = p.empresa_id
+                ORDER BY m.criado_em ASC, m.id ASC LIMIT 1) AS prim_saldo_ant,
+              (SELECT m.criado_em FROM estoque_movimentacoes m
+                WHERE m.produto_id = p.id AND m.empresa_id = p.empresa_id
+                ORDER BY m.criado_em ASC, m.id ASC LIMIT 1) AS prim_criado_em,
+              (SELECT m.saldo_posterior FROM estoque_movimentacoes m
+                WHERE m.produto_id = p.id AND m.empresa_id = p.empresa_id
+                ORDER BY m.criado_em DESC, m.id DESC LIMIT 1) AS ult_saldo_post,
+              (SELECT m.criado_em FROM estoque_movimentacoes m
+                WHERE m.produto_id = p.id AND m.empresa_id = p.empresa_id
+                ORDER BY m.criado_em DESC, m.id DESC LIMIT 1) AS ult_criado_em
+         FROM produtos p
+        WHERE p.empresa_id = ?`,
+    )
+    .bind(empresaId)
+    .all<{
+      id: number;
+      estoque_atual: number;
+      preco_custo: number | null;
+      criado_em: string | null;
+      atualizado_em: string | null;
+      prim_saldo_ant: number | null;
+      prim_criado_em: string | null;
+      ult_saldo_post: number | null;
+      ult_criado_em: string | null;
+    }>();
+
+  let inseridas = 0;
+
+  for (const r of produtos || []) {
+    const estoqueAtual = Number(r.estoque_atual ?? 0);
+    const custo = r.preco_custo != null ? Number(r.preco_custo) : null;
+
+    // Caso 1: Produto nunca teve nenhuma movimentação registrada, mas possui estoque > 0
+    if (r.prim_saldo_ant === null) {
+      if (estoqueAtual > 0.000001) {
+        await database
+          .prepare(
+            `INSERT INTO estoque_movimentacoes
+               (empresa_id, produto_id, tipo, origem, quantidade, saldo_anterior, saldo_posterior, custo_unitario, observacao, criado_em)
+             VALUES (?, ?, 'E', 'CADASTRO_MANUAL', ?, 0, ?, ?, 'Entrada inicial no cadastro manual do produto', COALESCE(?, datetime('now')))`,
+          )
+          .bind(empresaId, r.id, estoqueAtual, estoqueAtual, custo, r.criado_em)
+          .run();
+        inseridas++;
+      }
+      continue;
+    }
+
+    // Caso 2: Produto já tem movimentações, mas a primeira movimentação partiu de saldo_anterior > 0
+    const primSaldoAnt = Number(r.prim_saldo_ant);
+    if (primSaldoAnt > 0.000001) {
+      const usarCriadoProd = !!(r.criado_em && r.prim_criado_em && r.criado_em < r.prim_criado_em);
+      if (usarCriadoProd) {
+        await database
+          .prepare(
+            `INSERT INTO estoque_movimentacoes
+               (empresa_id, produto_id, tipo, origem, quantidade, saldo_anterior, saldo_posterior, custo_unitario, observacao, criado_em)
+             VALUES (?, ?, 'E', 'CADASTRO_MANUAL', ?, 0, ?, ?, 'Entrada inicial no cadastro manual do produto', ?)`,
+          )
+          .bind(empresaId, r.id, primSaldoAnt, primSaldoAnt, custo, r.criado_em)
+          .run();
+      } else {
+        await database
+          .prepare(
+            `INSERT INTO estoque_movimentacoes
+               (empresa_id, produto_id, tipo, origem, quantidade, saldo_anterior, saldo_posterior, custo_unitario, observacao, criado_em)
+             VALUES (?, ?, 'E', 'CADASTRO_MANUAL', ?, 0, ?, ?, 'Entrada inicial no cadastro manual do produto', datetime(COALESCE(?, datetime('now')), '-1 second'))`,
+          )
+          .bind(empresaId, r.id, primSaldoAnt, primSaldoAnt, custo, r.prim_criado_em)
+          .run();
+      }
+      inseridas++;
+    }
+
+    // Caso 3: Saldo final da última movimentação difere do estoque_atual atual (edição manual posterior no cadastro)
+    if (r.ult_saldo_post !== null) {
+      const ultSaldoPost = Number(r.ult_saldo_post);
+      const delta = estoqueAtual - ultSaldoPost;
+      if (Math.abs(delta) > 0.000001) {
+        const tipo: 'E' | 'S' = delta > 0 ? 'E' : 'S';
+        const obs =
+          delta > 0
+            ? 'Entrada manual no cadastro do produto'
+            : 'Saída / redução manual no cadastro do produto';
+        const usarAtualizadoProd = !!(r.atualizado_em && r.ult_criado_em && r.atualizado_em > r.ult_criado_em);
+        if (usarAtualizadoProd) {
+          await database
+            .prepare(
+              `INSERT INTO estoque_movimentacoes
+                 (empresa_id, produto_id, tipo, origem, quantidade, saldo_anterior, saldo_posterior, custo_unitario, observacao, criado_em)
+               VALUES (?, ?, ?, 'CADASTRO_MANUAL', ?, ?, ?, ?, ?, ?)`,
+            )
+            .bind(empresaId, r.id, tipo, delta, ultSaldoPost, estoqueAtual, custo, obs, r.atualizado_em)
+            .run();
+        } else {
+          await database
+            .prepare(
+              `INSERT INTO estoque_movimentacoes
+                 (empresa_id, produto_id, tipo, origem, quantidade, saldo_anterior, saldo_posterior, custo_unitario, observacao, criado_em)
+               VALUES (?, ?, ?, 'CADASTRO_MANUAL', ?, ?, ?, ?, ?, datetime(COALESCE(?, datetime('now')), '+1 second'))`,
+            )
+            .bind(empresaId, r.id, tipo, delta, ultSaldoPost, estoqueAtual, custo, obs, r.ult_criado_em)
+            .run();
+        }
+        inseridas++;
+      }
+    }
+  }
+
+  return { inseridas };
+}

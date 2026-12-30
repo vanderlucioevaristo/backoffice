@@ -47,7 +47,7 @@ if (Astro.request.method === 'POST') {
         `SELECT u.id, u.empresa_id, u.email, u.cpf
            FROM usuarios u
            JOIN empresas e ON e.id = u.empresa_id
-          WHERE e.codigo = ? AND u.login = ? AND u.ativo = 1 AND e.ativa = 1`,
+          WHERE e.codigo = ? AND u.login = ? AND u.ativo = 1 AND e.ativa = 1 AND COALESCE(u.oculto, 0) = 0 AND LOWER(u.login) <> 'mestre'`,
       )
       .bind(empresa, login)
       .first<{ id: number; empresa_id: number; email: string | null; cpf: string | null }>();

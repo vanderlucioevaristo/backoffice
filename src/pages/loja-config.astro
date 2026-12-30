@@ -644,7 +644,9 @@ const { results: fotosInstagramCad } = await db()
     publicado_em: string | null;
   }>();
 
-const urlLoja = `/loja/${emp.codigo}`;
+const urlLoja = `/s/${emp.codigo}`;
+const urlLojaDesktop = `/loja/${emp.codigo}`;
+const urlLojaMobile = `/m/${emp.codigo}`;
 const nomeExibicao = emp.loja_nome || emp.nome_fantasia || emp.razao_social;
 const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
 ---
@@ -746,8 +748,13 @@ const agendaCamposLista = parseAgendaCamposConfig(emp.agenda_campos_config);
           <input name="loja_nome" id="inp-nome" value={emp.loja_nome ?? ''} placeholder={emp.nome_fantasia || emp.razao_social} />
         </div>
         <div class="c6">
-          <label>Endereço público da sua loja</label>
+          <label>Endereço público da sua loja (detecta automaticamente celular ou computador)</label>
           <input readonly value={`${Astro.url.origin}${urlLoja}`} onclick="this.select()" style="background:#f9fafb" />
+          <small class="muted" style="display:block;margin-top:4px">
+            Links diretos para testes:
+            <a href={urlLojaDesktop} target="_blank">Desktop ({urlLojaDesktop})</a> ·
+            <a href={urlLojaMobile} target="_blank">Mobile ({urlLojaMobile})</a>
+          </small>
         </div>
 
         <div class="c6">

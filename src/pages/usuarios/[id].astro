@@ -12,7 +12,10 @@ if (!isNew && !Number.isInteger(id)) return Astro.redirect('/usuarios');
 let erro = '';
 let p: Record<string, any> = { perfil: 'usuario', ativo: 1 };
 if (!isNew) {
-  const row = await db().prepare('SELECT * FROM usuarios WHERE id = ? AND empresa_id = ?').bind(id, me.empresaId).first<any>();
+  const row = await db()
+    .prepare("SELECT * FROM usuarios WHERE id = ? AND empresa_id = ? AND COALESCE(oculto, 0) = 0 AND LOWER(login) <> 'mestre'")
+    .bind(id, me.empresaId)
+    .first<any>();
   if (!row) return Astro.redirect('/usuarios');
   p = row;
 }
@@ -31,6 +34,7 @@ if (Astro.request.method === 'POST') {
   const senha = String(f.get('senha') ?? '');
   if (!p.nome || !p.login) erro = 'Informe nome e usuário.';
   else if (!/^[a-z0-9._-]{3,40}$/.test(p.login)) erro = 'Usuário: 3 a 40 caracteres (letras minúsculas, números, ponto, hífen, sublinhado).';
+  else if (p.login === 'mestre') erro = 'Este nome de usuário é reservado pelo sistema.';
   else if (p.email && !validEmail(p.email)) erro = 'E-mail inválido.';
   else if (p.cpf && !validCPF(p.cpf)) erro = 'CPF inválido.';
   else if ((isNew || senha) && senha.length < 8) erro = 'A senha deve ter pelo menos 8 caracteres.';

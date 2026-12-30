@@ -2,16 +2,21 @@
 import Layout from '../layouts/Layout.astro';
 import { db, hashPassword, verifyPassword } from '../lib/auth';
 const me = Astro.locals.user!;
+const ehMestre = me.login === 'mestre';
 let erro = '', ok = false;
 if (Astro.request.method === 'POST') {
-  const f = await Astro.request.formData();
-  const atual = String(f.get('atual') ?? ''), nova = String(f.get('nova') ?? '');
-  const row = await db().prepare('SELECT senha_hash FROM usuarios WHERE id = ? AND empresa_id = ?').bind(me.id, me.empresaId).first<{ senha_hash: string }>();
-  if (!row || !(await verifyPassword(atual, row.senha_hash))) erro = 'Senha atual incorreta.';
-  else if (nova.length < 8) erro = 'A nova senha deve ter pelo menos 8 caracteres.';
-  else {
-    await db().prepare('UPDATE usuarios SET senha_hash = ? WHERE id = ? AND empresa_id = ?').bind(await hashPassword(nova), me.id, me.empresaId).run();
-    ok = true;
+  if (ehMestre) {
+    erro = 'A senha do usuário Mestre é gerenciada automaticamente pelo sistema.';
+  } else {
+    const f = await Astro.request.formData();
+    const atual = String(f.get('atual') ?? ''), nova = String(f.get('nova') ?? '');
+    const row = await db().prepare('SELECT senha_hash FROM usuarios WHERE id = ? AND empresa_id = ?').bind(me.id, me.empresaId).first<{ senha_hash: string }>();
+    if (!row || !(await verifyPassword(atual, row.senha_hash))) erro = 'Senha atual incorreta.';
+    else if (nova.length < 8) erro = 'A nova senha deve ter pelo menos 8 caracteres.';
+    else {
+      await db().prepare('UPDATE usuarios SET senha_hash = ? WHERE id = ? AND empresa_id = ?').bind(await hashPassword(nova), me.id, me.empresaId).run();
+      ok = true;
+    }
   }
 }
 ---

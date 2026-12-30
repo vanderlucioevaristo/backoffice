@@ -1371,6 +1371,9 @@ const catHeaderText =
             {empresa.cnpj ? ` · CNPJ ${formatDoc(empresa.cnpj)}` : ''} · Todos os direitos reservados.
           </span>
         )}
+        <span style="margin-left:10px">
+          · <a href={`/m/${empresa.codigo}`} style="color:inherit;opacity:0.85">📱 Versão mobile</a>
+        </span>
       </div>
     </footer>
 

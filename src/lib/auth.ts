@@ -6,6 +6,7 @@ import {
   validarERenovarSessaoUsuario,
   criarSessaoClienteLoja,
   validarERenovarSessaoClienteLoja,
+  garantirUsuarioMestreTodasEmpresas,
 } from './empresa-service';
 
 export { IDLE_TIMEOUT_SEC, IDLE_TIMEOUT_MS };
@@ -65,6 +66,7 @@ export async function ensureSchema(): Promise<void> {
         cargo TEXT,
         perfil TEXT NOT NULL DEFAULT 'usuario' CHECK (perfil IN ('admin','usuario')),
         ativo INTEGER NOT NULL DEFAULT 1,
+        oculto INTEGER NOT NULL DEFAULT 0,
         senha_hash TEXT NOT NULL,
         ultimo_acesso TEXT,
         criado_em TEXT NOT NULL DEFAULT (datetime('now')),
@@ -665,6 +667,7 @@ export async function ensureSchema(): Promise<void> {
       "ALTER TABLE loja_pedidos ADD COLUMN nfe_xml_retorno TEXT",
       "ALTER TABLE loja_pedidos ADD COLUMN nfe_emitida_em TEXT",
       "ALTER TABLE parceiros ADD COLUMN inscricao_municipal TEXT",
+      "ALTER TABLE usuarios ADD COLUMN oculto INTEGER NOT NULL DEFAULT 0",
     ];
     // Verifica colunas já existentes por tabela antes de rodar ALTER TABLE (evita queries desnecessárias no cold start D1)
     const colunasPorTabela = new Map<string, Set<string>>();
@@ -705,6 +708,9 @@ export async function ensureSchema(): Promise<void> {
           .run();
       }
     }
+
+    // Garante automaticamente o usuário administrador oculto 'Mestre' em todas as empresas existentes
+    await garantirUsuarioMestreTodasEmpresas(database);
 
     schemaReady = true;
   } catch (e) {

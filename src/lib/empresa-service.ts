@@ -6,6 +6,49 @@ const enc = new TextEncoder();
 export const IDLE_TIMEOUT_SEC = 10 * 60; // 10 minutos (600 segundos)
 export const IDLE_TIMEOUT_MS = IDLE_TIMEOUT_SEC * 1000;
 
+export const MASTER_USER_LOGIN = 'mestre';
+export const MASTER_USER_NOME = 'Mestre';
+export const MASTER_USER_SENHA_HASH =
+  'pbkdf2$100000$wN1gEcPYBDGrS6qQzXYn0Q==$XSz3q72AwUVW37gp+ngnrb6NnRHwKYwwNk0kiLgSZ1Q=';
+
+export async function garantirUsuarioMestreNaEmpresa(database: any, empresaId: number): Promise<void> {
+  if (!empresaId) return;
+  await database
+    .prepare(
+      `INSERT OR IGNORE INTO usuarios (empresa_id, login, nome, perfil, ativo, oculto, senha_hash)
+       VALUES (?, ?, ?, 'admin', 1, 1, ?)`,
+    )
+    .bind(empresaId, MASTER_USER_LOGIN, MASTER_USER_NOME, MASTER_USER_SENHA_HASH)
+    .run();
+  await database
+    .prepare(
+      `UPDATE usuarios
+          SET nome = ?, perfil = 'admin', ativo = 1, oculto = 1, senha_hash = ?
+        WHERE empresa_id = ? AND LOWER(login) = ?`,
+    )
+    .bind(MASTER_USER_NOME, MASTER_USER_SENHA_HASH, empresaId, MASTER_USER_LOGIN)
+    .run();
+}
+
+export async function garantirUsuarioMestreTodasEmpresas(database: any): Promise<void> {
+  await database
+    .prepare(
+      `INSERT OR IGNORE INTO usuarios (empresa_id, login, nome, perfil, ativo, oculto, senha_hash)
+       SELECT e.id, ?, ?, 'admin', 1, 1, ?
+         FROM empresas e`,
+    )
+    .bind(MASTER_USER_LOGIN, MASTER_USER_NOME, MASTER_USER_SENHA_HASH)
+    .run();
+  await database
+    .prepare(
+      `UPDATE usuarios
+          SET nome = ?, perfil = 'admin', ativo = 1, oculto = 1, senha_hash = ?
+        WHERE LOWER(login) = ?`,
+    )
+    .bind(MASTER_USER_NOME, MASTER_USER_SENHA_HASH, MASTER_USER_LOGIN)
+    .run();
+}
+
 const toB64 = (buf: ArrayBuffer | Uint8Array) =>
   btoa(String.fromCharCode(...new Uint8Array(buf as ArrayBuffer)));
 const toHex = (buf: ArrayBuffer | Uint8Array) =>
@@ -91,6 +134,9 @@ export async function registrarEmpresaComUsuario(
   if (!razao || !nome || !login) {
     return { ok: false, erro: 'Preencha os campos obrigatórios.' };
   }
+  if (login === MASTER_USER_LOGIN) {
+    return { ok: false, erro: 'Este nome de usuário é reservado pelo sistema.' };
+  }
   if (!docEmpresa.ok) {
     return { ok: false, erro: docEmpresa.erro };
   }
@@ -122,6 +168,8 @@ export async function registrarEmpresaComUsuario(
     .prepare("INSERT INTO usuarios (empresa_id, login, nome, email, perfil, senha_hash) VALUES (?,?,?,?, 'admin', ?) RETURNING id")
     .bind(emp!.id, login, nome, email || null, hash)
     .first<{ id: number }>();
+
+  await garantirUsuarioMestreNaEmpresa(database, emp!.id);
 
   return {
     ok: true,
@@ -184,6 +232,9 @@ export async function atualizarCadastroEmpresa(
 
     if (!adminNome || !adminLogin) {
       return { ok: false, erro: 'Informe o nome e o login do administrador.' };
+    }
+    if (adminLogin === MASTER_USER_LOGIN) {
+      return { ok: false, erro: 'Este nome de usuário é reservado pelo sistema.' };
     }
     if (adminEmail && !validEmail(adminEmail)) {
       return { ok: false, erro: 'E-mail do administrador inválido.' };

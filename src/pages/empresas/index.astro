@@ -117,7 +117,7 @@ const editandoEmp = editId
 const editandoAdmin = editandoEmp
   ? await db()
       .prepare(
-        "SELECT id, nome, login, email FROM usuarios WHERE empresa_id = ? ORDER BY CASE WHEN perfil = 'admin' THEN 0 ELSE 1 END, id ASC LIMIT 1",
+        "SELECT id, nome, login, email FROM usuarios WHERE empresa_id = ? AND COALESCE(oculto, 0) = 0 AND LOWER(login) <> 'mestre' ORDER BY CASE WHEN perfil = 'admin' THEN 0 ELSE 1 END, id ASC LIMIT 1",
       )
       .bind(editandoEmp.id)
       .first<{ id: number; nome: string; login: string; email: string | null }>()
@@ -131,7 +131,7 @@ const { results: empresas } = await db()
             GROUP_CONCAT(u.login, ', ') AS usuarios_login,
             COUNT(u.id) AS total_usuarios
        FROM empresas e
-       LEFT JOIN usuarios u ON u.empresa_id = e.id
+       LEFT JOIN usuarios u ON u.empresa_id = e.id AND COALESCE(u.oculto, 0) = 0 AND LOWER(u.login) <> 'mestre'
       GROUP BY e.id
       ORDER BY e.id ASC`,
   )
@@ -358,8 +358,8 @@ const { results: empresas } = await db()
                 <span class="muted" style="font-size:12.5px">{e.usuarios_login || '—'}</span>
               </td>
               <td>
-                <a href={`/loja/${e.codigo}`} target="_blank">
-                  /loja/{e.codigo} ↗
+                <a href={`/s/${e.codigo}`} target="_blank" title="Abre automaticamente no front mobile ou desktop conforme o dispositivo">
+                  /s/{e.codigo} ↗
                 </a>
               </td>
               <td>

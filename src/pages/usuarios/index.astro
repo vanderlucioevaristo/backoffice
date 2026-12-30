@@ -3,7 +3,7 @@ import Layout from '../../layouts/Layout.astro';
 import { db } from '../../lib/auth';
 const u = Astro.locals.user!;
 const { results } = await db()
-  .prepare('SELECT id, login, nome, email, cargo, perfil, ativo, ultimo_acesso FROM usuarios WHERE empresa_id = ? ORDER BY nome COLLATE NOCASE')
+  .prepare("SELECT id, login, nome, email, cargo, perfil, ativo, ultimo_acesso FROM usuarios WHERE empresa_id = ? AND COALESCE(oculto, 0) = 0 AND LOWER(login) <> 'mestre' ORDER BY nome COLLATE NOCASE")
   .bind(u.empresaId).all<any>();
 const ok = Astro.url.searchParams.get('ok');
 ---

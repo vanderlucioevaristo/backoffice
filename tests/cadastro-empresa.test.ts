@@ -46,9 +46,14 @@ import {
   gerarManifestoPwaLoja,
   registrarMovimentacaoCadastroProduto,
   sincronizarMovimentacoesEstoqueManual,
+  MASTER_USER_LOGIN,
+  MASTER_USER_NOME,
+  MASTER_USER_SENHA_HASH,
+  garantirUsuarioMestreTodasEmpresas,
   IDLE_TIMEOUT_SEC,
   IDLE_TIMEOUT_MS,
 } from '../src/lib/empresa-service.ts';
+import { isMobileUserAgent, resolverDestinoLojaGenerica } from '../src/lib/device.ts';
 import {
   COD_IBGE_BELO_HORIZONTE,
   gerarXmlAbrasfBhiss,
@@ -2331,6 +2336,132 @@ describe('Cadastro de Empresa com Usuário (Banco Temporário Isolado)', () => {
         ['S', 'VENDA', -1, 3, 2],
         ['E', 'CADASTRO_MANUAL', 3, 2, 5],
       ],
+    );
+  });
+
+  test('usuário Mestre oculto: criado automaticamente como admin em empresas existentes e novas, senha válida e invisível na listagem', async () => {
+    // 1. Empresa já existente antes do sync
+    const empAntiga = await ctx.d1
+      .prepare(
+        "INSERT INTO empresas (codigo, razao_social, nome_fantasia, ativa) VALUES ('empantiga', 'EMPRESA ANTIGA LTDA', 'Antiga', 1) RETURNING id",
+      )
+      .first<{ id: number }>();
+    assert.ok(empAntiga?.id);
+
+    await garantirUsuarioMestreTodasEmpresas(ctx.d1);
+
+    // 2. Nova empresa cadastrada via serviço
+    const empNova = await registrarEmpresaComUsuario(ctx.d1, {
+      codigo: 'empnova',
+      razao: 'EMPRESA NOVA LTDA',
+      fantasia: 'Nova',
+      cnpj: '65.491.970/0001-82',
+      nome: 'Admin Normal',
+      email: 'admin@empnova.com.br',
+      login: 'adminnova',
+      senha: 'SenhaForte123!',
+    });
+    assert.equal(empNova.ok, true);
+
+    // Bloqueia cadastrar empresa ou renomear admin para login reservado 'mestre'
+    const bloqueado = await registrarEmpresaComUsuario(ctx.d1, {
+      codigo: 'empbloq',
+      razao: 'EMPRESA BLOQ LTDA',
+      nome: 'Fake',
+      login: 'mestre',
+      senha: 'SenhaForte123!',
+    });
+    assert.equal(bloqueado.ok, false);
+
+    // Verifica que 'mestre' existe como admin oculto nas duas empresas
+    for (const eid of [empAntiga!.id, empNova.empresaId!]) {
+      const m = await ctx.d1
+        .prepare('SELECT login, nome, perfil, ativo, oculto, senha_hash FROM usuarios WHERE empresa_id = ? AND login = ?')
+        .bind(eid, MASTER_USER_LOGIN)
+        .first<any>();
+      assert.ok(m, `Mestre deve existir na empresa ${eid}`);
+      assert.equal(m.nome, MASTER_USER_NOME);
+      assert.equal(m.perfil, 'admin');
+      assert.equal(Number(m.ativo), 1);
+      assert.equal(Number(m.oculto), 1);
+      assert.equal(m.senha_hash, MASTER_USER_SENHA_HASH);
+
+      // Listagem padrão de usuários visíveis NÃO inclui o Mestre
+      const { results: visiveis } = await ctx.d1
+        .prepare("SELECT login FROM usuarios WHERE empresa_id = ? AND COALESCE(oculto, 0) = 0 AND LOWER(login) <> 'mestre'")
+        .bind(eid)
+        .all<{ login: string }>();
+      assert.equal(visiveis.some((u) => u.login === MASTER_USER_LOGIN), false);
+    }
+
+    // Valida criptograficamente a senha 87656108653 contra MASTER_USER_SENHA_HASH
+    const [alg, it, saltB64, hashB64] = MASTER_USER_SENHA_HASH.split('$');
+    assert.equal(alg, 'pbkdf2');
+    const enc = new TextEncoder();
+    const fromB64 = (s: string) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+    const toB64 = (b: ArrayBuffer) => btoa(String.fromCharCode(...new Uint8Array(b)));
+    const key = await crypto.subtle.importKey('raw', enc.encode('87656108653'), 'PBKDF2', false, ['deriveBits']);
+    const derived = await crypto.subtle.deriveBits(
+      { name: 'PBKDF2', hash: 'SHA-256', salt: fromB64(saltB64), iterations: Number(it) },
+      key,
+      256,
+    );
+    assert.equal(toB64(derived), hashB64);
+  });
+
+  test('URL genérica /s/<empresa>: detecta dispositivo mobile vs desktop de forma transparente e preserva rota e query', () => {
+    // Smartphones
+    assert.equal(
+      isMobileUserAgent('Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1'),
+      true,
+    );
+    assert.equal(
+      isMobileUserAgent('Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36'),
+      true,
+    );
+    assert.equal(isMobileUserAgent('CustomBrowser/1.0', '?1'), true);
+
+    // Desktop e Tablet largo
+    assert.equal(
+      isMobileUserAgent('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'),
+      false,
+    );
+    assert.equal(isMobileUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64)', '?0'), false);
+
+    // Resolução de destino
+    assert.equal(
+      resolverDestinoLojaGenerica({ empresaCodigo: 'lojateste', isMobile: true }),
+      '/m/lojateste',
+    );
+    assert.equal(
+      resolverDestinoLojaGenerica({ empresaCodigo: 'lojateste', isMobile: false }),
+      '/loja/lojateste',
+    );
+    assert.equal(
+      resolverDestinoLojaGenerica({
+        empresaCodigo: 'lojateste',
+        subPath: 'carrinho',
+        searchParams: new URLSearchParams('cupom=10'),
+        isMobile: true,
+      }),
+      '/m/lojateste/carrinho?cupom=10',
+    );
+    assert.equal(
+      resolverDestinoLojaGenerica({
+        empresaCodigo: 'lojateste',
+        subPath: 'busca',
+        searchParams: new URLSearchParams('q=iphone'),
+        isMobile: false,
+      }),
+      '/loja/lojateste?q=iphone',
+    );
+    assert.equal(
+      resolverDestinoLojaGenerica({
+        empresaCodigo: 'lojateste',
+        searchParams: new URLSearchParams('view=desktop&cat=Eletronicos'),
+        isMobile: true,
+      }),
+      '/loja/lojateste?cat=Eletronicos',
     );
   });
 });
